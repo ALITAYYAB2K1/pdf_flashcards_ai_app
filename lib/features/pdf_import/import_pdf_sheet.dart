@@ -12,6 +12,7 @@ import 'package:material_ui/material_ui.dart';
 import '../../core/theme/app_theme.dart';
 import '../../core/widgets/folio_ui.dart';
 import '../ai_generator/ai_provider.dart';
+import '../ai_generator/local_model_manager.dart';
 import '../pdf_import/pdf_extractor_service.dart';
 import '../settings/settings_provider.dart';
 
@@ -46,8 +47,9 @@ class _ImportPdfSheetState extends ConsumerState<ImportPdfSheet> {
     final AppColors colors = context.colors;
     final TextTheme text = Theme.of(context).textTheme;
     final AiSettings settings = ref.watch(aiSettingsProvider);
-    final bool hasKey =
-        settings.preset.requiresApiKey && settings.apiKey.isNotEmpty;
+    final bool hasEngine =
+        settings.preset == AiProviderPreset.onDevice ||
+        (settings.preset.requiresApiKey && settings.apiKey.isNotEmpty);
 
     return SafeArea(
       top: false,
@@ -140,19 +142,19 @@ class _ImportPdfSheetState extends ConsumerState<ImportPdfSheet> {
                   colors: colors,
                   text: text,
                   hasFile: _file != null,
-                  hasKey: hasKey,
+                  hasKey: hasEngine,
                   generating: _generating,
                   totalPages: _result?.totalPages ?? 0,
                   start: _rangeStart,
                   end: _rangeEnd,
                   density: _density,
                   style: _style,
-                  onTap: hasKey ? _generate : null,
+                  onTap: hasEngine ? _generate : null,
                 ),
                 const SizedBox(height: 10),
                 _PrivacyFootnote(colors: colors, text: text),
                 const SizedBox(height: 8),
-                if (!hasKey) ...<Widget>[
+                if (!hasEngine) ...<Widget>[
                   _SettingsLink(
                     colors: colors,
                     text: text,
@@ -197,7 +199,8 @@ class _ImportPdfSheetState extends ConsumerState<ImportPdfSheet> {
       setState(() {
         _result = result;
         if (result.isLikelyScanned) {
-          _hint = 'This looks like a scanned PDF. Text extraction may be '
+          _hint =
+              'This looks like a scanned PDF. Text extraction may be '
               'sparse; AI generation works best with selectable text.';
           _status = 'Extracted ${result.totalPages} pages (scan detected).';
         } else {
@@ -228,16 +231,26 @@ class _ImportPdfSheetState extends ConsumerState<ImportPdfSheet> {
       return;
     }
     final AiSettings settings = ref.read(aiSettingsProvider);
+    final LocalModelInfo localModel = ref.read(selectedLocalModelProvider);
     final FlashcardAiEngine engine = AiEngineFactory.forPreset(
       preset: settings.preset,
       customBaseUrl: settings.customBaseUrl,
       customModel: settings.customModel,
       apiKey: settings.apiKey,
+      localModel: localModel,
     );
     if (!await engine.isReady) {
+      final bool onDevice = settings.preset == AiProviderPreset.onDevice;
       setState(() {
-        _error = '${settings.preset.label} is not configured. Add a key in '
-            'Settings first.';
+        _error = onDevice
+            ? 'No offline model is downloaded yet. Open Settings → '
+                  'On-Device Offline and download ${localModel.displayName} '
+                  '(${localModel.sizeLabel}) before generating.'
+            : '${settings.preset.label} is not configured. Add a key in '
+                  'Settings first.';
+        _status = onDevice
+            ? 'Offline model not downloaded.'
+            : 'Engine not configured.';
       });
       return;
     }
@@ -267,6 +280,9 @@ class _ImportPdfSheetState extends ConsumerState<ImportPdfSheet> {
       }
 
       final List<GeneratedCardDraft> allDrafts = <GeneratedCardDraft>[];
+      final Duration chunkTimeout = settings.preset == AiProviderPreset.onDevice
+          ? const Duration(minutes: 10)
+          : const Duration(seconds: 30);
       final int chunks = (pageCount / 3).ceil(); // ~3 pages per chunk
       for (int chunk = 0; chunk < chunks; chunk++) {
         if (!mounted) {
@@ -288,7 +304,7 @@ class _ImportPdfSheetState extends ConsumerState<ImportPdfSheet> {
               targetCards: targetCards ~/ chunks,
               style: _style,
             )
-            .timeout(const Duration(seconds: 30));
+            .timeout(chunkTimeout);
         allDrafts.addAll(drafts);
       }
       if (!mounted) {
@@ -319,16 +335,16 @@ enum CardDensity { concise, standard, exam }
 
 extension CardDensityLabel on CardDensity {
   String get label => switch (this) {
-        CardDensity.concise => 'Concise',
-        CardDensity.standard => 'Standard',
-        CardDensity.exam => 'Exam Prep',
-      };
+    CardDensity.concise => 'Concise',
+    CardDensity.standard => 'Standard',
+    CardDensity.exam => 'Exam Prep',
+  };
 
   String get subtitle => switch (this) {
-        CardDensity.concise => '~12 cards',
-        CardDensity.standard => '~24 cards',
-        CardDensity.exam => '~40 cards',
-      };
+    CardDensity.concise => '~12 cards',
+    CardDensity.standard => '~24 cards',
+    CardDensity.exam => '~40 cards',
+  };
 }
 
 // ---------------------------------------------------------------- sub widgets
@@ -498,11 +514,7 @@ class _PageRange extends StatelessWidget {
         children: <Widget>[
           Row(
             children: <Widget>[
-              Icon(
-                Icons.auto_stories,
-                size: 18,
-                color: colors.accentPrimary,
-              ),
+              Icon(Icons.auto_stories, size: 18, color: colors.accentPrimary),
               const SizedBox(width: 6),
               Expanded(
                 child: Text(
@@ -516,9 +528,7 @@ class _PageRange extends StatelessWidget {
               Text(
                 totalPages == 0
                     ? '—'
-                    : 'Pages $startPage to $endPage (${
-                          (endPage - startPage + 1).clamp(0, totalPages)
-                        } pages)',
+                    : 'Pages $startPage to $endPage (${(endPage - startPage + 1).clamp(0, totalPages)} pages)',
                 style: text.labelMedium?.copyWith(
                   color: colors.accentPrimary,
                   fontWeight: FontWeight.w600,
@@ -583,13 +593,9 @@ class _RangePreset extends StatelessWidget {
         onPressed: () {},
         style: TextButton.styleFrom(
           backgroundColor: selected ? colors.accentPrimary : null,
-          foregroundColor: selected
-              ? colors.onAccent
-              : colors.inkPrimary,
+          foregroundColor: selected ? colors.onAccent : colors.inkPrimary,
           padding: const EdgeInsets.symmetric(vertical: 8),
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(8),
-          ),
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
         ),
         child: Text(
           label,

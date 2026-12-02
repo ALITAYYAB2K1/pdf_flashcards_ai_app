@@ -5,6 +5,7 @@
 /// tonal palette. No login, no telemetry, no cloud.
 library;
 
+import 'package:dio/dio.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_riverpod/legacy.dart';
 import 'package:material_ui/material_ui.dart';
@@ -12,6 +13,7 @@ import 'package:material_ui/material_ui.dart';
 import '../../core/theme/app_theme.dart';
 import '../../core/widgets/folio_ui.dart';
 import '../ai_generator/ai_provider.dart';
+import '../ai_generator/local_model_manager.dart';
 import 'settings_provider.dart';
 
 /// Top-level entry: a bottom-sheet-sized settings page pushed onto the
@@ -56,11 +58,10 @@ class SettingsScreen extends ConsumerWidget {
                     },
                   ),
                   const SizedBox(height: FolioSpacing.cardGap),
-                  if (settings.preset != AiProviderPreset.onDevice)
-                    _ModelCard(
-                      colors: colors,
-                      preset: settings.preset,
-                    ),
+                  if (settings.preset == AiProviderPreset.onDevice)
+                    const _LocalModelCard()
+                  else
+                    _ModelCard(colors: colors, preset: settings.preset),
                   const SizedBox(height: FolioSpacing.cardGap),
                   if (settings.preset.requiresApiKey)
                     _ApiKeyBox(
@@ -306,15 +307,15 @@ class _EngineOption extends StatelessWidget {
           color: selected
               ? colors.accentTint
               : (preset == AiProviderPreset.onDevice
-                  ? colors.accentTint.withValues(alpha: 0.15)
-                  : colors.surfaceCard),
+                    ? colors.accentTint.withValues(alpha: 0.15)
+                    : colors.surfaceCard),
           borderRadius: BorderRadius.circular(16),
           border: Border.all(
             color: selected
                 ? colors.accentPrimary
                 : (preset == AiProviderPreset.onDevice
-                    ? colors.accentPrimary.withValues(alpha: 0.35)
-                    : colors.borderHairline),
+                      ? colors.accentPrimary.withValues(alpha: 0.35)
+                      : colors.borderHairline),
           ),
         ),
         child: Row(
@@ -417,10 +418,7 @@ class _EngineOption extends StatelessWidget {
 // ----------------------------------------------------------------- model card
 
 class _ModelCard extends StatelessWidget {
-  const _ModelCard({
-    required this.colors,
-    required this.preset,
-  });
+  const _ModelCard({required this.colors, required this.preset});
 
   final AppColors colors;
   final AiProviderPreset preset;
@@ -436,11 +434,7 @@ class _ModelCard extends StatelessWidget {
         children: <Widget>[
           Row(
             children: <Widget>[
-              Icon(
-                Icons.memory,
-                size: 20,
-                color: colors.accentPrimary,
-              ),
+              Icon(Icons.memory, size: 20, color: colors.accentPrimary),
               const SizedBox(width: 8),
               Text(
                 'Active In-Browser Engine',
@@ -451,10 +445,7 @@ class _ModelCard extends StatelessWidget {
               ),
               const Spacer(),
               Container(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 8,
-                  vertical: 4,
-                ),
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
                 decoration: BoxDecoration(
                   color: colors.accentTint,
                   borderRadius: BorderRadius.circular(AppTheme.pillRadius),
@@ -563,6 +554,441 @@ class _ModelCard extends StatelessWidget {
   }
 }
 
+// ------------------------------------------------------ local model card
+
+class _LocalModelCard extends ConsumerStatefulWidget {
+  const _LocalModelCard();
+
+  @override
+  ConsumerState<_LocalModelCard> createState() => _LocalModelCardState();
+}
+
+class _LocalModelCardState extends ConsumerState<_LocalModelCard> {
+  final Set<String> _downloaded = <String>{};
+  String? _downloadingId;
+  CancelToken? _cancelToken;
+  double _progress = 0;
+  bool _checking = true;
+  String? _error;
+
+  @override
+  void initState() {
+    super.initState();
+    _refreshDownloaded();
+  }
+
+  Future<void> _refreshDownloaded() async {
+    final LocalModelManager manager = ref.read(localModelManagerProvider);
+    final Set<String> downloaded = <String>{};
+    for (final LocalModelInfo model in LocalModelInfo.curated) {
+      if (await manager.isDownloaded(model)) {
+        downloaded.add(model.id);
+      }
+    }
+    if (!mounted) {
+      return;
+    }
+    setState(() {
+      _downloaded
+        ..clear()
+        ..addAll(downloaded);
+      _checking = false;
+    });
+  }
+
+  Future<void> _download(LocalModelInfo model) async {
+    if (_downloadingId != null) {
+      return;
+    }
+    final CancelToken token = CancelToken();
+    setState(() {
+      _downloadingId = model.id;
+      _cancelToken = token;
+      _progress = 0;
+      _error = null;
+    });
+
+    try {
+      await ref
+          .read(localModelManagerProvider)
+          .download(
+            model,
+            cancelToken: token,
+            onProgress: (int received, int total) {
+              if (!mounted || _downloadingId != model.id) {
+                return;
+              }
+              final int denominator = total > 0 ? total : model.approxBytes;
+              final double next = denominator <= 0 ? 0 : received / denominator;
+              setState(() {
+                _progress = next.clamp(0.0, 1.0);
+              });
+            },
+          );
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _progress = 1;
+        _downloaded.add(model.id);
+      });
+      _showSnack('${model.displayName} is ready for offline generation.');
+    } on DioException catch (error) {
+      if (!mounted) {
+        return;
+      }
+      if (CancelToken.isCancel(error)) {
+        _showSnack('Download canceled.');
+      } else {
+        setState(() {
+          _error =
+              'Could not download ${model.displayName}. Check the '
+              'connection and try again.';
+        });
+      }
+    } catch (_) {
+      if (mounted) {
+        setState(() {
+          _error =
+              'Could not download ${model.displayName}. Check the '
+              'connection and try again.';
+        });
+      }
+    } finally {
+      if (mounted) {
+        setState(() {
+          _downloadingId = null;
+          _cancelToken = null;
+        });
+      }
+    }
+  }
+
+  Future<void> _delete(LocalModelInfo model) async {
+    setState(() => _error = null);
+    try {
+      await ref.read(localModelManagerProvider).delete(model);
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _downloaded.remove(model.id);
+        _progress = 0;
+      });
+      _showSnack('${model.displayName} removed from this device.');
+    } catch (_) {
+      if (mounted) {
+        setState(() {
+          _error = 'Could not delete ${model.displayName} from storage.';
+        });
+      }
+    }
+  }
+
+  void _cancelDownload() {
+    _cancelToken?.cancel('Cancelled by user');
+  }
+
+  void _showSnack(String message) {
+    if (!mounted) {
+      return;
+    }
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(
+        SnackBar(
+          content: Text(message),
+          backgroundColor: context.colors.surfaceElevated,
+        ),
+      );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final AppColors colors = context.colors;
+    final TextTheme text = Theme.of(context).textTheme;
+    final List<LocalModelInfo> models = LocalModelInfo.curated;
+    final LocalModelInfo selected = ref.watch(selectedLocalModelProvider);
+
+    return FolioCard(
+      padding: const EdgeInsets.all(16),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          Row(
+            children: <Widget>[
+              Icon(Icons.memory, size: 20, color: colors.accentPrimary),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  'Offline GGUF Models',
+                  style: text.labelLarge?.copyWith(
+                    color: colors.inkPrimary,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
+              PillTag(
+                label: '6 GB Safe',
+                tone: PillTone.tint,
+                style: text.labelSmall,
+              ),
+            ],
+          ),
+          const SizedBox(height: 4),
+          Text(
+            'Download one model once. Flashcard generation then runs fully on '
+            'this device with no account or API key.',
+            style: text.bodySmall?.copyWith(
+              color: colors.inkSecondary,
+              height: 1.45,
+            ),
+          ),
+          const SizedBox(height: 12),
+          if (_checking)
+            Text(
+              'Checking local storage…',
+              style: text.bodySmall?.copyWith(color: colors.inkSecondary),
+            )
+          else
+            for (int index = 0; index < models.length; index++) ...<Widget>[
+              _LocalModelOption(
+                colors: colors,
+                text: text,
+                model: models[index],
+                selected: selected.id == models[index].id,
+                downloaded: _downloaded.contains(models[index].id),
+                downloading: _downloadingId == models[index].id,
+                progress: _progress,
+                onSelect: () => ref
+                    .read(selectedLocalModelProvider.notifier)
+                    .select(models[index]),
+                onDownload: () => _download(models[index]),
+                onCancel: _cancelDownload,
+                onDelete: () => _delete(models[index]),
+              ),
+              if (index != models.length - 1) const SizedBox(height: 10),
+            ],
+          if (_error != null) ...<Widget>[
+            const SizedBox(height: 10),
+            Container(
+              padding: const EdgeInsets.all(10),
+              decoration: BoxDecoration(
+                color: colors.surfaceElevated,
+                borderRadius: BorderRadius.circular(8),
+                border: Border.all(color: colors.accentDeep, width: 2),
+              ),
+              child: Row(
+                children: <Widget>[
+                  Icon(Icons.error_outline, size: 18, color: colors.accentDeep),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      _error!,
+                      style: text.bodySmall?.copyWith(
+                        color: colors.inkPrimary,
+                        height: 1.4,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+}
+
+class _LocalModelOption extends StatelessWidget {
+  const _LocalModelOption({
+    required this.colors,
+    required this.text,
+    required this.model,
+    required this.selected,
+    required this.downloaded,
+    required this.downloading,
+    required this.progress,
+    required this.onSelect,
+    required this.onDownload,
+    required this.onCancel,
+    required this.onDelete,
+  });
+
+  final AppColors colors;
+  final TextTheme text;
+  final LocalModelInfo model;
+  final bool selected;
+  final bool downloaded;
+  final bool downloading;
+  final double progress;
+  final VoidCallback onSelect;
+  final VoidCallback onDownload;
+  final VoidCallback onCancel;
+  final VoidCallback onDelete;
+
+  @override
+  Widget build(BuildContext context) {
+    return PressableScale(
+      onTap: onSelect,
+      child: Container(
+        padding: const EdgeInsets.all(12),
+        decoration: BoxDecoration(
+          color: selected
+              ? colors.accentTint.withValues(alpha: 0.4)
+              : colors.surfaceElevated,
+          borderRadius: BorderRadius.circular(12),
+          border: Border.all(
+            color: selected ? colors.accentPrimary : colors.borderHairline,
+          ),
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: <Widget>[
+            Row(
+              children: <Widget>[
+                Icon(
+                  selected ? Icons.check_circle : Icons.radio_button_unchecked,
+                  size: 18,
+                  color: selected ? colors.accentPrimary : colors.inkSecondary,
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    model.displayName,
+                    style: text.labelLarge?.copyWith(
+                      color: colors.inkPrimary,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ),
+                PillTag(
+                  label: downloaded ? 'Downloaded' : model.sizeLabel,
+                  tone: downloaded ? PillTone.tint : PillTone.neutral,
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 8,
+                    vertical: 3,
+                  ),
+                  style: text.labelSmall,
+                ),
+              ],
+            ),
+            const SizedBox(height: 4),
+            Padding(
+              padding: const EdgeInsets.only(left: 26),
+              child: Text(
+                model.description,
+                style: text.bodySmall?.copyWith(
+                  color: colors.inkSecondary,
+                  height: 1.4,
+                ),
+              ),
+            ),
+            const SizedBox(height: 10),
+            Padding(
+              padding: const EdgeInsets.only(left: 26),
+              child: Row(
+                children: <Widget>[
+                  if (downloading) ...<Widget>[
+                    Expanded(
+                      child: ClipRRect(
+                        borderRadius: BorderRadius.circular(4),
+                        child: TonalProgressBar(
+                          value: progress,
+                          height: 6,
+                          trackColor: colors.bgPrimary,
+                          fillColor: colors.accentPrimary,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Text(
+                      '${(progress * 100).round()}%',
+                      style: text.labelSmall?.copyWith(
+                        color: colors.inkSecondary,
+                        fontFamily: 'monospace',
+                      ),
+                    ),
+                    const SizedBox(width: 2),
+                    TextButton(
+                      onPressed: onCancel,
+                      style: TextButton.styleFrom(
+                        minimumSize: const Size(0, 32),
+                        padding: const EdgeInsets.symmetric(horizontal: 8),
+                      ),
+                      child: Text(
+                        'Cancel',
+                        style: text.labelSmall?.copyWith(
+                          color: colors.accentDeep,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ),
+                  ] else if (downloaded) ...<Widget>[
+                    Icon(
+                      Icons.check_circle_outline,
+                      size: 15,
+                      color: colors.accentPrimary,
+                    ),
+                    const SizedBox(width: 5),
+                    Expanded(
+                      child: Text(
+                        'Ready offline',
+                        style: text.labelSmall?.copyWith(
+                          color: colors.accentOnTint,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ),
+                    TextButton(
+                      onPressed: onDelete,
+                      style: TextButton.styleFrom(
+                        minimumSize: const Size(0, 32),
+                        padding: const EdgeInsets.symmetric(horizontal: 8),
+                      ),
+                      child: Text(
+                        'Delete',
+                        style: text.labelSmall?.copyWith(
+                          color: colors.accentDeep,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ),
+                  ] else ...<Widget>[
+                    Expanded(
+                      child: Text(
+                        '${model.sizeLabel} download',
+                        style: text.labelSmall?.copyWith(
+                          color: colors.inkSecondary,
+                        ),
+                      ),
+                    ),
+                    FilledButton(
+                      onPressed: onDownload,
+                      style: FilledButton.styleFrom(
+                        backgroundColor: colors.accentPrimary,
+                        foregroundColor: colors.onAccent,
+                        elevation: 0,
+                        minimumSize: const Size(0, 32),
+                        padding: const EdgeInsets.symmetric(horizontal: 12),
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(8),
+                        ),
+                      ),
+                      child: const Text('Download'),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
 // ------------------------------------------------------------------ api key
 
 class _ApiKeyBox extends ConsumerWidget {
@@ -642,14 +1068,13 @@ class _ApiKeyBox extends ConsumerWidget {
                   ),
                   suffixIcon: IconButton(
                     icon: Icon(
-                      obscured
-                          ? Icons.visibility_off
-                          : Icons.visibility,
+                      obscured ? Icons.visibility_off : Icons.visibility,
                       size: 18,
                       color: colors.inkSecondary,
                     ),
                     onPressed: () =>
-                        ref.read(_obscureKeyProvider.notifier).state = !obscured,
+                        ref.read(_obscureKeyProvider.notifier).state =
+                            !obscured,
                     visualDensity: VisualDensity.compact,
                   ),
                 ),
@@ -717,9 +1142,7 @@ class _ApiKeyBox extends ConsumerWidget {
                   ..hideCurrentSnackBar()
                   ..showSnackBar(
                     SnackBar(
-                      content: Text(
-                        'Get a free key at ${url.toString()}',
-                      ),
+                      content: Text('Get a free key at ${url.toString()}'),
                       action: SnackBarAction(
                         label: 'Copy',
                         onPressed: () async {
@@ -820,9 +1243,7 @@ class _AlgorithmSection extends StatelessWidget {
                   onChanged: null,
                   activeColor: colors.accentPrimary,
                   checkColor: colors.onAccent,
-                  side: const BorderSide(
-                    color: Colors.transparent,
-                  ),
+                  side: const BorderSide(color: Colors.transparent),
                 ),
               ),
             ],
@@ -994,11 +1415,7 @@ class _ExportRow extends StatelessWidget {
                 style: text.labelLarge?.copyWith(color: colors.inkPrimary),
               ),
             ),
-            Icon(
-              Icons.download,
-              size: 18,
-              color: colors.inkSecondary,
-            ),
+            Icon(Icons.download, size: 18, color: colors.inkSecondary),
           ],
         ),
       ),
@@ -1050,9 +1467,8 @@ class _PaletteSection extends ConsumerWidget {
                 active: !isDark,
                 swatchColor: colors.bgPrimary,
                 inkColor: colors.inkPrimary,
-                onTap: () => ref
-                    .read(themeModeProvider.notifier)
-                    .set(ThemeMode.light),
+                onTap: () =>
+                    ref.read(themeModeProvider.notifier).set(ThemeMode.light),
               ),
             ),
             const SizedBox(width: 10),
@@ -1062,9 +1478,8 @@ class _PaletteSection extends ConsumerWidget {
                 active: isDark,
                 swatchColor: colors.surfaceCard,
                 inkColor: colors.inkPrimary,
-                onTap: () => ref
-                    .read(themeModeProvider.notifier)
-                    .set(ThemeMode.dark),
+                onTap: () =>
+                    ref.read(themeModeProvider.notifier).set(ThemeMode.dark),
               ),
             ),
           ],
@@ -1102,9 +1517,7 @@ class _PaletteSwatch extends StatelessWidget {
           color: active ? colors.surfaceCard : colors.surfaceElevated,
           borderRadius: BorderRadius.circular(8),
           border: Border.all(
-            color: active
-                ? colors.accentPrimary
-                : colors.borderHairline,
+            color: active ? colors.accentPrimary : colors.borderHairline,
             width: active ? 2 : 1,
           ),
         ),
@@ -1153,9 +1566,7 @@ class _PaletteSwatch extends StatelessWidget {
                 Text(
                   label,
                   style: text.labelSmall?.copyWith(
-                    color: active
-                        ? colors.accentOnTint
-                        : colors.inkSecondary,
+                    color: active ? colors.accentOnTint : colors.inkSecondary,
                     fontWeight: active ? FontWeight.w700 : FontWeight.w500,
                   ),
                 ),

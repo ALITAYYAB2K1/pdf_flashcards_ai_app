@@ -11,6 +11,9 @@ import 'dart:math' as math;
 import 'package:dio/dio.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 
+import 'local_model_manager.dart';
+import 'on_device_llama_engine.dart';
+
 /// A single draft flashcard produced by an AI engine from one PDF chunk.
 class GeneratedCardDraft {
   const GeneratedCardDraft({
@@ -61,65 +64,59 @@ enum CardStyle { qa, cloze, mixed }
 
 extension CardStyleLabel on CardStyle {
   String get label => switch (this) {
-        CardStyle.qa => 'Q&A',
-        CardStyle.cloze => 'Cloze',
-        CardStyle.mixed => 'Mixed',
-      };
+    CardStyle.qa => 'Q&A',
+    CardStyle.cloze => 'Cloze',
+    CardStyle.mixed => 'Mixed',
+  };
 
   String get subtitle => switch (this) {
-        CardStyle.qa => 'Concept recall',
-        CardStyle.cloze => 'Fill-in blanks',
-        CardStyle.mixed => 'Balanced mix',
-      };
+    CardStyle.qa => 'Concept recall',
+    CardStyle.cloze => 'Fill-in blanks',
+    CardStyle.mixed => 'Balanced mix',
+  };
 }
 
 /// Built-in AI providers. `onDevice` is handled by `llamadart` directly and
 /// is included here so the settings screen can enumerate all five AGENTS.md
 /// modes in one place.
-enum AiProviderPreset {
-  gemini,
-  groq,
-  openrouter,
-  custom,
-  onDevice,
-}
+enum AiProviderPreset { gemini, groq, openrouter, custom, onDevice }
 
 extension AiProviderPresetInfo on AiProviderPreset {
   String get label => switch (this) {
-        AiProviderPreset.gemini => 'Gemini 1.5 Flash (Free Tier)',
-        AiProviderPreset.groq => 'Groq Free API',
-        AiProviderPreset.openrouter => 'OpenRouter Community Models',
-        AiProviderPreset.custom => 'Custom / Local Ollama',
-        AiProviderPreset.onDevice => 'On-Device Offline',
-      };
+    AiProviderPreset.gemini => 'Gemini 1.5 Flash (Free Tier)',
+    AiProviderPreset.groq => 'Groq Free API',
+    AiProviderPreset.openrouter => 'OpenRouter Community Models',
+    AiProviderPreset.custom => 'Custom / Local Ollama',
+    AiProviderPreset.onDevice => 'On-Device Offline',
+  };
 
   String get subtitle => switch (this) {
-        AiProviderPreset.gemini => 'Google AI Studio',
-        AiProviderPreset.groq => 'Llama-3.3 70B',
-        AiProviderPreset.openrouter => 'Multi-Provider',
-        AiProviderPreset.custom => 'localhost:11434',
-        AiProviderPreset.onDevice => 'Zero latency network hops',
-      };
+    AiProviderPreset.gemini => 'Google AI Studio',
+    AiProviderPreset.groq => 'Llama-3.3 70B',
+    AiProviderPreset.openrouter => 'Multi-Provider',
+    AiProviderPreset.custom => 'localhost:11434',
+    AiProviderPreset.onDevice => 'Zero latency network hops',
+  };
 
   /// Default base URL for OpenAI-compatible endpoints. `null` means the
   /// provider is not HTTP-based (on-device) or must be user-entered.
   String? get baseUrl => switch (this) {
-        AiProviderPreset.gemini =>
-            'https://generativelanguage.googleapis.com/v1beta/openai',
-        AiProviderPreset.groq => 'https://api.groq.com/openai/v1',
-        AiProviderPreset.openrouter => 'https://openrouter.ai/api/v1',
-        AiProviderPreset.custom => null,
-        AiProviderPreset.onDevice => null,
-      };
+    AiProviderPreset.gemini =>
+      'https://generativelanguage.googleapis.com/v1beta/openai',
+    AiProviderPreset.groq => 'https://api.groq.com/openai/v1',
+    AiProviderPreset.openrouter => 'https://openrouter.ai/api/v1',
+    AiProviderPreset.custom => null,
+    AiProviderPreset.onDevice => null,
+  };
 
   /// Default model name for the preset.
   String get defaultModel => switch (this) {
-        AiProviderPreset.gemini => 'gemini-3.5-flash-lite',
-        AiProviderPreset.groq => 'openai/gpt-oss-20b',
-        AiProviderPreset.openrouter => 'openrouter/free',
-        AiProviderPreset.custom => '',
-        AiProviderPreset.onDevice => 'Qwen3-1.7B-Instruct',
-      };
+    AiProviderPreset.gemini => 'gemini-3.5-flash-lite',
+    AiProviderPreset.groq => 'openai/gpt-oss-20b',
+    AiProviderPreset.openrouter => 'openrouter/free',
+    AiProviderPreset.custom => '',
+    AiProviderPreset.onDevice => 'Qwen3-1.7B-Instruct',
+  };
 
   /// Whether this preset requires a user-pasted API key.
   bool get requiresApiKey => this != AiProviderPreset.onDevice;
@@ -199,10 +196,12 @@ class OpenAiCompatibleEngine implements FlashcardAiEngine {
     String? apiKey,
     Dio? client,
     FlutterSecureStorage? storage,
-  })  : _storage = storage ?? const FlutterSecureStorage(),
-        _dio = client ?? Dio() {
+  }) : _storage = storage ?? const FlutterSecureStorage(),
+       _dio = client ?? Dio() {
     final base = preset.baseUrl ?? customBaseUrl;
-    _baseUrl = base == null || base.isEmpty ? '' : base.replaceAll(RegExp(r'/+$'), '');
+    _baseUrl = base == null || base.isEmpty
+        ? ''
+        : base.replaceAll(RegExp(r'/+$'), '');
     _model = (customModel ?? preset.defaultModel).trim();
   }
 
@@ -269,19 +268,15 @@ class OpenAiCompatibleEngine implements FlashcardAiEngine {
     final systemPrompt = _buildSystemPrompt(style, targetCards, startPage);
     final userPrompt = _buildUserPrompt(chunkText, style);
 
-    final response = await _postWithRetry(
-      _chatUrl,
-      <String, dynamic>{
-        'model': _model,
-        'messages': <Map<String, dynamic>>[
-          <String, dynamic>{'role': 'system', 'content': systemPrompt},
-          <String, dynamic>{'role': 'user', 'content': userPrompt},
-        ],
-        'temperature': 0.4,
-        'response_format': <String, dynamic>{'type': 'json_object'},
-      },
-      key,
-    );
+    final response = await _postWithRetry(_chatUrl, <String, dynamic>{
+      'model': _model,
+      'messages': <Map<String, dynamic>>[
+        <String, dynamic>{'role': 'system', 'content': systemPrompt},
+        <String, dynamic>{'role': 'user', 'content': userPrompt},
+      ],
+      'temperature': 0.4,
+      'response_format': <String, dynamic>{'type': 'json_object'},
+    }, key);
 
     final content = _extractContent(response);
     return _parseCards(content, startPage);
@@ -294,21 +289,17 @@ class OpenAiCompatibleEngine implements FlashcardAiEngine {
       if (key == null || key.isEmpty) {
         return false;
       }
-      await _postWithRetry(
-        _chatUrl,
-        <String, dynamic>{
-          'model': _model,
-          'messages': <Map<String, dynamic>>[
-            <String, dynamic>{
-              'role': 'user',
-              'content': 'Reply with exactly: OK',
-            },
-          ],
-          'temperature': 0,
-          'max_tokens': 4,
-        },
-        key,
-      );
+      await _postWithRetry(_chatUrl, <String, dynamic>{
+        'model': _model,
+        'messages': <Map<String, dynamic>>[
+          <String, dynamic>{
+            'role': 'user',
+            'content': 'Reply with exactly: OK',
+          },
+        ],
+        'temperature': 0,
+        'max_tokens': 4,
+      }, key);
       return true;
     } catch (_) {
       return false;
@@ -340,7 +331,10 @@ class OpenAiCompatibleEngine implements FlashcardAiEngine {
         final Response response = await _dio.post(
           url,
           data: jsonEncode(body),
-          options: Options(headers: headers, receiveTimeout: const Duration(seconds: 60)),
+          options: Options(
+            headers: headers,
+            receiveTimeout: const Duration(seconds: 60),
+          ),
         );
         if (response.statusCode == 429) {
           throw DioException(
@@ -412,8 +406,7 @@ class OpenAiCompatibleEngine implements FlashcardAiEngine {
         GeneratedCardDraft(
           front: front,
           back: back,
-          tag: raw['tag'] != null &&
-                  (raw['tag'] as String).trim().isNotEmpty
+          tag: raw['tag'] != null && (raw['tag'] as String).trim().isNotEmpty
               ? (raw['tag'] as String).trim()
               : null,
           sourcePage: (raw['source_page'] as num?)?.toInt() ?? startPage,
@@ -429,7 +422,10 @@ class OpenAiCompatibleEngine implements FlashcardAiEngine {
   /// Qwen3-style models wrap reasoning in `thinking` tags; strip them plus the
   /// trailing `/no_think` echo before decoding.
   static String _stripThinkBlocks(String text) {
-    return text.replaceAll(RegExp(r'<thinking>.*?</thinking>', dotAll: true), '');
+    return text.replaceAll(
+      RegExp(r'<thinking>.*?</thinking>', dotAll: true),
+      '',
+    );
   }
 
   /// Pulls the first `{-codeBlock-}` JSON fence, falling back to the whole
@@ -449,14 +445,14 @@ class OpenAiCompatibleEngine implements FlashcardAiEngine {
     final String styleInstruction = switch (style) {
       CardStyle.qa =>
         'Generate question-and-answer flashcards. Each card has a clear '
-        'question on the front and a concise answer on the back.',
+            'question on the front and a concise answer on the back.',
       CardStyle.cloze =>
         'Generate cloze-deletion flashcards. On the front, mask the key '
-        'answer term with {{answer}} markers so the learner recalls it. On '
-        'the back, reveal the exact term that fills each blank.',
+            'answer term with {{answer}} markers so the learner recalls it. On '
+            'the back, reveal the exact term that fills each blank.',
       CardStyle.mixed =>
         'Generate a balanced mix: roughly half question-and-answer cards and '
-        'half cloze-deletion cards. Mask cloze answers with {{answer}}.',
+            'half cloze-deletion cards. Mask cloze answers with {{answer}}.',
     };
     return '''
 You are a flashcard authoring assistant. Convert the textbook chunk below
@@ -477,7 +473,8 @@ Rules:
   }
 
   String _buildUserPrompt(String chunkText, CardStyle style) {
-    final String clozeHint = style == CardStyle.cloze || style == CardStyle.mixed
+    final String clozeHint =
+        style == CardStyle.cloze || style == CardStyle.mixed
         ? '\nFor cloze cards, mark answers like: The {{capital of France}} is Paris.'
         : '';
     return '''Text chunk:
@@ -488,40 +485,6 @@ Generate the flashcards now.''';
   }
 }
 
-/// On-device offline engine placeholder backed by `llamadart`.
-///
-/// Generation itself is Stage-3 work; this stub exposes the same contract so
-/// the UI can show the On-Device Offline mode and report readiness once a
-/// GGUF model has been downloaded to the app support directory.
-class OnDeviceAiEngine implements FlashcardAiEngine {
-  const OnDeviceAiEngine();
-
-  @override
-  String get name => 'On-Device Offline';
-
-  @override
-  Future<bool> get isReady async {
-    // llamadart GGUF models are downloaded on demand in the generation flow.
-    // Until a model is present, report not ready.
-    return false;
-  }
-
-  @override
-  Future<List<GeneratedCardDraft>> generateFromChunk(
-    String chunkText,
-    int startPage, {
-    required int targetCards,
-    required CardStyle style,
-  }) async {
-    throw UnimplementedError(
-      'On-device GGUF generation is wired through llamadart in Stage 3.',
-    );
-  }
-
-  @override
-  Future<bool> testConnection() async => false;
-}
-
 /// Builds the right engine for a [AiProviderPreset].
 class AiEngineFactory {
   static FlashcardAiEngine forPreset({
@@ -529,9 +492,12 @@ class AiEngineFactory {
     String? customBaseUrl,
     String? customModel,
     String? apiKey,
+    LocalModelInfo? localModel,
   }) {
     if (preset == AiProviderPreset.onDevice) {
-      return const OnDeviceAiEngine();
+      return OnDeviceLlamaEngine(
+        model: localModel ?? LocalModelInfo.curated.first,
+      );
     }
     return OpenAiCompatibleEngine(
       preset: preset,
