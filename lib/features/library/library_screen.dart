@@ -4,6 +4,10 @@ import 'package:material_ui/material_ui.dart';
 import '../../core/models/deck_model.dart';
 import '../../core/theme/app_theme.dart';
 import '../../core/widgets/folio_ui.dart';
+import '../ai_generator/ai_provider.dart';
+import '../pdf_import/import_pdf_sheet.dart';
+import '../settings/settings_screen.dart';
+import '../staging/staging_review_screen.dart';
 import '../study/study_screen.dart';
 import 'library_controller.dart';
 
@@ -180,7 +184,13 @@ class _LibraryHeader extends ConsumerWidget {
                   size: 34,
                   radius: AppTheme.pillRadius,
                   tooltip: 'Settings',
-                  onPressed: () => _showSettingsSheet(context),
+                  onPressed: () {
+                    Navigator.of(context).push<void>(
+                      MaterialPageRoute<void>(
+                        builder: (BuildContext _) => const SettingsScreen(),
+                      ),
+                    );
+                  },
                 ),
               ],
             ),

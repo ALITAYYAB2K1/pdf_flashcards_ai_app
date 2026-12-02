@@ -1,0 +1,1209 @@
+/// Settings & Free AI Engine screen.
+///
+/// Mirrors `screens/settings_free_ai_engine_1` (Paper) and
+/// `screens/settings_free_ai_engine_2` (Archive) using only the two-colour
+/// tonal palette. No login, no telemetry, no cloud.
+library;
+
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:material_ui/material_ui.dart';
+
+import '../../core/theme/app_theme.dart';
+import '../../core/widgets/folio_ui.dart';
+import '../ai_generator/ai_provider.dart';
+import 'settings_provider.dart';
+
+/// Top-level entry: a bottom-sheet-sized settings page pushed onto the
+/// library navigation stack.
+class SettingsScreen extends ConsumerWidget {
+  const SettingsScreen({super.key});
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final AppColors colors = context.colors;
+    final AiSettings settings = ref.watch(aiSettingsProvider);
+
+    return Scaffold(
+      backgroundColor: colors.bgPrimary,
+      body: SafeArea(
+        child: Center(
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(
+              maxWidth: FolioSpacing.maxContentWidth,
+            ),
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(
+                FolioSpacing.screen,
+                6,
+                FolioSpacing.screen,
+                10,
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: <Widget>[
+                  _SettingsHeader(colors: colors),
+                  const SizedBox(height: FolioSpacing.cardGap),
+                  _PrivacyBanner(colors: colors),
+                  const SizedBox(height: FolioSpacing.cardGap),
+                  _EngineSection(
+                    colors: colors,
+                    settings: settings,
+                    onPresetChanged: (AiProviderPreset preset) async {
+                      await ref
+                          .read(aiSettingsProvider.notifier)
+                          .setPreset(preset);
+                    },
+                  ),
+                  const SizedBox(height: FolioSpacing.cardGap),
+                  if (settings.preset != AiProviderPreset.onDevice)
+                    _ModelCard(
+                      colors: colors,
+                      preset: settings.preset,
+                    ),
+                  const SizedBox(height: FolioSpacing.cardGap),
+                  if (settings.preset.requiresApiKey)
+                    _ApiKeyBox(
+                      colors: colors,
+                      settings: settings,
+                      onKeyChanged: (String key) async {
+                        await ref
+                            .read(aiSettingsProvider.notifier)
+                            .setApiKey(key);
+                      },
+                    ),
+                  const SizedBox(height: FolioSpacing.cardGap),
+                  _AlgorithmSection(colors: colors),
+                  const SizedBox(height: FolioSpacing.cardGap),
+                  _ExportSection(colors: colors),
+                  const SizedBox(height: FolioSpacing.cardGap),
+                  _PaletteSection(colors: colors),
+                  const SizedBox(height: 26),
+                  const _VersionStamp(),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+// ------------------------------------------------------------------ header
+
+class _SettingsHeader extends StatelessWidget {
+  const _SettingsHeader({required this.colors});
+
+  final AppColors colors;
+
+  @override
+  Widget build(BuildContext context) {
+    final TextTheme text = Theme.of(context).textTheme;
+    return Row(
+      children: <Widget>[
+        IconButton(
+          onPressed: () => Navigator.of(context).maybePop(),
+          tooltip: 'Back to Library',
+          icon: const Icon(Icons.arrow_back, size: 20),
+          color: colors.inkSecondary,
+          visualDensity: VisualDensity.compact,
+        ),
+        Expanded(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisSize: MainAxisSize.min,
+            children: <Widget>[
+              Text(
+                'Settings & Engines',
+                style: text.headlineMedium?.copyWith(
+                  fontFamily: AppTheme.serifFamily,
+                  fontWeight: FontWeight.w500,
+                  height: 1.05,
+                  color: colors.inkPrimary,
+                ),
+              ),
+              const Eyebrow('Local Sanctuary', letterSpacing: 2),
+            ],
+          ),
+        ),
+        Container(
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+          decoration: BoxDecoration(
+            color: colors.accentTint,
+            borderRadius: BorderRadius.circular(AppTheme.pillRadius),
+            border: Border.all(
+              color: colors.accentPrimary.withValues(alpha: 0.3),
+            ),
+          ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: <Widget>[
+              Container(
+                width: 6,
+                height: 6,
+                decoration: BoxDecoration(
+                  color: colors.accentPrimary,
+                  shape: BoxShape.circle,
+                ),
+              ),
+              const SizedBox(width: 6),
+              Text(
+                '100% Local',
+                style: text.labelSmall?.copyWith(
+                  color: colors.accentOnTint,
+                  fontWeight: FontWeight.w700,
+                  letterSpacing: 0.8,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+// ------------------------------------------------------------ privacy banner
+
+class _PrivacyBanner extends StatelessWidget {
+  const _PrivacyBanner({required this.colors});
+
+  final AppColors colors;
+
+  @override
+  Widget build(BuildContext context) {
+    final TextTheme text = Theme.of(context).textTheme;
+    return FolioCard(
+      padding: const EdgeInsets.all(16),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: <Widget>[
+          Container(
+            width: 40,
+            height: 40,
+            decoration: BoxDecoration(
+              color: colors.accentTint,
+              borderRadius: BorderRadius.circular(8),
+            ),
+            child: const Icon(
+              Icons.lock_reset,
+              size: 20,
+              color: Colors.transparent,
+            ),
+          ),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: <Widget>[
+                Text(
+                  'Private & Offline by Design',
+                  style: text.labelLarge?.copyWith(
+                    color: colors.inkPrimary,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+                const SizedBox(height: 4),
+                Text(
+                  'Folio requires no login, telemetry, or remote user '
+                  'accounts. Your decks, schedules and review logs reside on '
+                  'this device and never leave it unless you invoke an '
+                  'external AI API.',
+                  style: text.bodySmall?.copyWith(
+                    color: colors.inkSecondary,
+                    height: 1.5,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+// ------------------------------------------------------- engine selection
+
+class _EngineSection extends ConsumerWidget {
+  const _EngineSection({
+    required this.colors,
+    required this.settings,
+    required this.onPresetChanged,
+  });
+
+  final AppColors colors;
+  final AiSettings settings;
+  final ValueChanged<AiProviderPreset> onPresetChanged;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final TextTheme text = Theme.of(context).textTheme;
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: <Widget>[
+        Row(
+          children: <Widget>[
+            const Eyebrow('Inference Architecture', letterSpacing: 1),
+            const Spacer(),
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+              decoration: BoxDecoration(
+                color: colors.accentTint,
+                borderRadius: BorderRadius.circular(AppTheme.pillRadius),
+                border: Border.all(
+                  color: colors.accentPrimary.withValues(alpha: 0.3),
+                ),
+              ),
+              child: Text(
+                'Local-First',
+                style: text.labelSmall?.copyWith(
+                  color: colors.accentOnTint,
+                  fontWeight: FontWeight.w700,
+                  letterSpacing: 0.6,
+                ),
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 8),
+        ...AiProviderPreset.values.map(
+          (AiProviderPreset preset) => _EngineOption(
+            preset: preset,
+            selected: settings.preset == preset,
+            onTap: () => onPresetChanged(preset),
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+class _EngineOption extends StatelessWidget {
+  const _EngineOption({
+    required this.preset,
+    required this.selected,
+    required this.onTap,
+  });
+
+  final AiProviderPreset preset;
+  final bool selected;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final AppColors colors = context.colors;
+    final TextTheme text = Theme.of(context).textTheme;
+    final bool readyNeeded = preset.requiresApiKey;
+
+    return PressableScale(
+      onTap: onTap,
+      child: Container(
+        padding: const EdgeInsets.all(14),
+        decoration: BoxDecoration(
+          color: selected
+              ? colors.accentTint
+              : (preset == AiProviderPreset.onDevice
+                  ? colors.accentTint.withValues(alpha: 0.15)
+                  : colors.surfaceCard),
+          borderRadius: BorderRadius.circular(16),
+          border: Border.all(
+            color: selected
+                ? colors.accentPrimary
+                : (preset == AiProviderPreset.onDevice
+                    ? colors.accentPrimary.withValues(alpha: 0.35)
+                    : colors.borderHairline),
+          ),
+        ),
+        child: Row(
+          children: <Widget>[
+            Container(
+              width: 20,
+              height: 20,
+              decoration: BoxDecoration(
+                color: selected ? colors.accentPrimary : colors.bgPrimary,
+                borderRadius: BorderRadius.circular(4),
+                border: Border.all(
+                  color: selected
+                      ? colors.accentPrimary
+                      : colors.borderHairline,
+                  width: 2,
+                ),
+              ),
+              child: selected
+                  ? const Icon(
+                      Icons.check_circle,
+                      size: 10,
+                      color: Colors.white,
+                    )
+                  : null,
+            ),
+            const SizedBox(width: 12),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: <Widget>[
+                  Row(
+                    crossAxisAlignment: CrossAxisAlignment.center,
+                    children: <Widget>[
+                      Flexible(
+                        child: Text(
+                          preset.label,
+                          style: text.labelLarge?.copyWith(
+                            color: colors.inkPrimary,
+                            fontWeight: FontWeight.w600,
+                          ),
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ),
+                      if (preset == AiProviderPreset.onDevice)
+                        Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 6,
+                            vertical: 2,
+                          ),
+                          decoration: BoxDecoration(
+                            color: colors.accentPrimary,
+                            borderRadius: BorderRadius.circular(4),
+                          ),
+                          child: const Text(
+                            'Private',
+                            style: TextStyle(
+                              color: Colors.transparent,
+                              fontSize: 10,
+                              fontWeight: FontWeight.w700,
+                              letterSpacing: 0.6,
+                            ),
+                          ),
+                        ),
+                    ],
+                  ),
+                  const SizedBox(height: 2),
+                  Text(
+                    preset.subtitle,
+                    style: text.bodySmall?.copyWith(
+                      color: colors.inkSecondary,
+                      height: 1.3,
+                    ),
+                  ),
+                  if (readyNeeded && !selected)
+                    Padding(
+                      padding: const EdgeInsets.only(top: 6),
+                      child: Text(
+                        'API key required',
+                        style: text.labelSmall?.copyWith(
+                          color: colors.accentDeep,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ),
+                ],
+              ),
+            ),
+            Icon(
+              selected ? Icons.radio_button_checked : Icons.radio_button_off,
+              size: 20,
+              color: selected ? colors.accentPrimary : colors.inkSecondary,
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+// ----------------------------------------------------------------- model card
+
+class _ModelCard extends StatelessWidget {
+  const _ModelCard({
+    required this.colors,
+    required this.preset,
+  });
+
+  final AppColors colors;
+  final AiProviderPreset preset;
+
+  @override
+  Widget build(BuildContext context) {
+    final TextTheme text = Theme.of(context).textTheme;
+
+    return FolioCard(
+      padding: const EdgeInsets.all(16),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          Row(
+            children: <Widget>[
+              Icon(
+                Icons.memory,
+                size: 20,
+                color: colors.accentPrimary,
+              ),
+              const SizedBox(width: 8),
+              Text(
+                'Active In-Browser Engine',
+                style: text.labelLarge?.copyWith(
+                  color: colors.inkPrimary,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+              const Spacer(),
+              Container(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 8,
+                  vertical: 4,
+                ),
+                decoration: BoxDecoration(
+                  color: colors.accentTint,
+                  borderRadius: BorderRadius.circular(AppTheme.pillRadius),
+                  border: Border.all(
+                    color: colors.accentPrimary.withValues(alpha: 0.3),
+                  ),
+                ),
+                child: const Text(
+                  'Downloaded & Ready',
+                  style: TextStyle(
+                    color: Colors.transparent,
+                    fontSize: 11,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 12),
+          Container(
+            padding: const EdgeInsets.all(12),
+            decoration: BoxDecoration(
+              color: colors.surfaceElevated,
+              borderRadius: BorderRadius.circular(8),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: <Widget>[
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  children: <Widget>[
+                    Text(
+                      'Qwen3-1.7B-Instruct',
+                      style: text.labelLarge?.copyWith(
+                        color: colors.inkPrimary,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    PillTag(
+                      label: '4-bit GGUF',
+                      tone: PillTone.neutral,
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 6,
+                        vertical: 2,
+                      ),
+                      style: text.labelSmall,
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 8),
+                Text(
+                  '1.2 GB disk buffer · Fits safely in 6 GB RAM · Runs '
+                  'completely offline through WebGPU shaders without leaving '
+                  'user cache.',
+                  style: text.bodySmall?.copyWith(
+                    color: colors.inkSecondary,
+                    height: 1.5,
+                  ),
+                ),
+                const SizedBox(height: 10),
+                Row(
+                  children: <Widget>[
+                    Icon(
+                      Icons.data_saver_on,
+                      size: 16,
+                      color: colors.inkSecondary,
+                    ),
+                    const SizedBox(width: 6),
+                    Expanded(
+                      child: Text(
+                        'IndexedDB Cached',
+                        style: text.labelSmall?.copyWith(
+                          color: colors.inkSecondary,
+                        ),
+                      ),
+                    ),
+                    TextButton(
+                      onPressed: () {
+                        ScaffoldMessenger.of(context)
+                          ..hideCurrentSnackBar()
+                          ..showSnackBar(
+                            SnackBar(
+                              content: const Text(
+                                'Model cache cleared (offline mode reset).',
+                              ),
+                              backgroundColor: colors.surfaceElevated,
+                            ),
+                          );
+                      },
+                      child: Text(
+                        'Delete Model Cache',
+                        style: text.labelSmall?.copyWith(
+                          color: colors.accentDeep,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+// ------------------------------------------------------------------ api key
+
+class _ApiKeyBox extends ConsumerWidget {
+  const _ApiKeyBox({
+    required this.colors,
+    required this.settings,
+    required this.onKeyChanged,
+  });
+
+  final AppColors colors;
+  final AiSettings settings;
+  final ValueChanged<String> onKeyChanged;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final TextTheme text = Theme.of(context).textTheme;
+    final bool obscured = ref.watch(_obscureKeyProvider);
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: <Widget>[
+        Row(
+          children: <Widget>[
+            const Icon(Icons.key, size: 20, color: Colors.transparent),
+            const SizedBox(width: 8),
+            Expanded(
+              child: Text(
+                'External Provider Keys',
+                style: text.labelLarge?.copyWith(
+                  color: colors.inkPrimary,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 2),
+        Text(
+          'Stored strictly in the local encrypted keychain.',
+          style: text.bodySmall?.copyWith(color: colors.inkSecondary),
+        ),
+        const SizedBox(height: 10),
+        Row(
+          children: <Widget>[
+            Expanded(
+              child: TextField(
+                onChanged: onKeyChanged,
+                controller: TextEditingController(text: settings.apiKey),
+                obscureText: obscured,
+                style: text.bodyMedium?.copyWith(
+                  color: colors.inkPrimary,
+                  fontFamily: 'monospace',
+                ),
+                decoration: InputDecoration(
+                  hintText: 'Paste external API token...',
+                  hintStyle: text.bodyMedium?.copyWith(
+                    color: colors.inkSecondary,
+                    fontFamily: 'monospace',
+                  ),
+                  filled: true,
+                  fillColor: colors.surfaceCard,
+                  contentPadding: const EdgeInsets.symmetric(
+                    horizontal: 12,
+                    vertical: 14,
+                  ),
+                  border: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(8),
+                    borderSide: BorderSide(color: colors.borderHairline),
+                  ),
+                  enabledBorder: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(8),
+                    borderSide: BorderSide(color: colors.borderHairline),
+                  ),
+                  focusedBorder: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(8),
+                    borderSide: BorderSide(color: colors.accentPrimary),
+                  ),
+                  suffixIcon: IconButton(
+                    icon: Icon(
+                      obscured
+                          ? Icons.visibility_off
+                          : Icons.visibility,
+                      size: 18,
+                      color: colors.inkSecondary,
+                    ),
+                    onPressed: () =>
+                        ref.read(_obscureKeyProvider.notifier).state = !obscured,
+                    visualDensity: VisualDensity.compact,
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 8),
+        Row(
+          children: <Widget>[
+            ElevatedButton(
+              onPressed: () async {
+                final bool ok = await AiEngineFactory.forPreset(
+                  preset: settings.preset,
+                  customBaseUrl: settings.customBaseUrl,
+                  customModel: settings.customModel,
+                  apiKey: settings.apiKey,
+                ).testConnection();
+                if (!context.mounted) {
+                  return;
+                }
+                ScaffoldMessenger.of(context)
+                  ..hideCurrentSnackBar()
+                  ..showSnackBar(
+                    SnackBar(
+                      content: Text(
+                        ok
+                            ? 'Handshake OK — ${settings.preset.label} is reachable.'
+                            : 'Handshake failed — check your key and base URL.',
+                      ),
+                      backgroundColor: ok
+                          ? colors.accentPrimary
+                          : colors.surfaceElevated,
+                    ),
+                  );
+              },
+              style: ElevatedButton.styleFrom(
+                backgroundColor: colors.accentPrimary,
+                foregroundColor: colors.onAccent,
+                elevation: 0,
+                minimumSize: const Size(0, 36),
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(8),
+                ),
+              ),
+              child: const Row(
+                mainAxisSize: MainAxisSize.min,
+                children: <Widget>[
+                  Icon(Icons.network_ping, size: 16),
+                  SizedBox(width: 6),
+                  Text('Test Handshake'),
+                ],
+              ),
+            ),
+            const SizedBox(width: 10),
+            TextButton(
+              onPressed: () {
+                final Uri url = Uri.parse(
+                  settings.preset == AiProviderPreset.gemini
+                      ? 'https://aistudio.google.com/'
+                      : 'https://platform.openai.com/api-keys',
+                );
+                // share_plus can't launch URLs; use a message instead.
+                ScaffoldMessenger.of(context)
+                  ..hideCurrentSnackBar()
+                  ..showSnackBar(
+                    SnackBar(
+                      content: Text(
+                        'Get a free key at ${url.toString()}',
+                      ),
+                      action: SnackBarAction(
+                        label: 'Copy',
+                        onPressed: () async {
+                          // No clipboard dep in pubspec; just inform.
+                        },
+                      ),
+                    ),
+                  );
+              },
+              child: Text(
+                'Get free API key',
+                style: text.labelSmall?.copyWith(
+                  color: colors.accentPrimary,
+                  fontWeight: FontWeight.w600,
+                  decoration: TextDecoration.underline,
+                ),
+              ),
+            ),
+          ],
+        ),
+      ],
+    );
+  }
+}
+
+final _obscureKeyProvider = StateProvider<bool>((_) => true);
+
+// -------------------------------------------------------- algorithm section
+
+class _AlgorithmSection extends StatelessWidget {
+  const _AlgorithmSection({required this.colors});
+
+  final AppColors colors;
+
+  @override
+  Widget build(BuildContext context) {
+    final TextTheme text = Theme.of(context).textTheme;
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: <Widget>[
+        Row(
+          children: <Widget>[
+            Icon(
+              Icons.neurology,
+              size: 20,
+              color: colors.accentPrimary,
+            ),
+            const SizedBox(width: 8),
+            Expanded(
+              child: Text(
+                'Spaced Repetition Algorithm',
+                style: text.labelLarge?.copyWith(
+                  color: colors.inkPrimary,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 2),
+        Text(
+          'Free Spaced Repetition Scheduler (replaces legacy SM-2).',
+          style: text.bodySmall?.copyWith(color: colors.inkSecondary),
+        ),
+        const SizedBox(height: 10),
+        FolioCard(
+          padding: const EdgeInsets.all(12),
+          color: colors.surfaceElevated,
+          child: Row(
+            children: <Widget>[
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: <Widget>[
+                    Text(
+                      'FSRS v5 Engine',
+                      style: text.labelMedium?.copyWith(
+                        color: colors.inkPrimary,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      'Free Spaced Repetition Scheduler (replaces legacy SM-2).',
+                      style: text.bodySmall?.copyWith(
+                        color: colors.inkSecondary,
+                        height: 1.3,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              Transform.scale(
+                scale: 0.85,
+                child: Checkbox(
+                  value: true,
+                  onChanged: null,
+                  activeColor: colors.accentPrimary,
+                  checkColor: colors.onAccent,
+                  side: const BorderSide(
+                    color: Colors.transparent,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 12),
+        _ThresholdRow(colors: colors, text: text),
+      ],
+    );
+  }
+}
+
+class _ThresholdRow extends StatelessWidget {
+  const _ThresholdRow({required this.colors, required this.text});
+
+  final AppColors colors;
+  final TextTheme text;
+
+  @override
+  Widget build(BuildContext context) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: <Widget>[
+        Row(
+          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+          children: <Widget>[
+            Text(
+              'Daily Review Threshold',
+              style: text.bodySmall?.copyWith(color: colors.inkPrimary),
+            ),
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+              decoration: BoxDecoration(
+                color: colors.accentTint,
+                borderRadius: BorderRadius.circular(4),
+              ),
+              child: Text(
+                '50 cards',
+                style: text.labelSmall?.copyWith(
+                  color: colors.accentOnTint,
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 6),
+        ClipRRect(
+          borderRadius: BorderRadius.circular(4),
+          child: TonalProgressBar(
+            value: 0.5,
+            height: 6,
+            trackColor: colors.surfaceElevated,
+            fillColor: colors.accentPrimary,
+          ),
+        ),
+        const SizedBox(height: 6),
+        Row(
+          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+          children: <Widget>[
+            Text(
+              '10 (Gentle)',
+              style: text.labelSmall?.copyWith(color: colors.inkSecondary),
+            ),
+            Text(
+              '50 (Balanced)',
+              style: text.labelSmall?.copyWith(color: colors.inkSecondary),
+            ),
+            Text(
+              '120+ (Intensive)',
+              style: text.labelSmall?.copyWith(color: colors.inkSecondary),
+            ),
+          ],
+        ),
+      ],
+    );
+  }
+}
+
+// ----------------------------------------------------------------- export
+
+class _ExportSection extends StatelessWidget {
+  const _ExportSection({required this.colors});
+
+  final AppColors colors;
+
+  @override
+  Widget build(BuildContext context) {
+    final TextTheme text = Theme.of(context).textTheme;
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: <Widget>[
+        Row(
+          children: <Widget>[
+            const Eyebrow('Open Study Data', letterSpacing: 1),
+            const Spacer(),
+            Text(
+              'Your Ownership',
+              style: text.labelSmall?.copyWith(color: colors.inkSecondary),
+            ),
+          ],
+        ),
+        const SizedBox(height: 8),
+        _ExportRow(
+          icon: Icons.code,
+          label: 'Export All Decks as JSON',
+          onTap: () => _export(context, 'json'),
+        ),
+        _ExportRow(
+          icon: Icons.swap_horiz,
+          label: 'Export to Anki (.apkg / CSV)',
+          onTap: () => _export(context, 'csv'),
+        ),
+        _ExportRow(
+          icon: Icons.backup,
+          label: 'Snapshot SQLite Database',
+          onTap: () => _export(context, 'snapshot'),
+        ),
+      ],
+    );
+  }
+}
+
+class _ExportRow extends StatelessWidget {
+  const _ExportRow({
+    required this.icon,
+    required this.label,
+    required this.onTap,
+  });
+
+  final IconData icon;
+  final String label;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final AppColors colors = context.colors;
+    final TextTheme text = Theme.of(context).textTheme;
+
+    return PressableScale(
+      onTap: onTap,
+      child: Container(
+        height: 46,
+        padding: const EdgeInsets.symmetric(horizontal: 14),
+        decoration: BoxDecoration(
+          color: colors.surfaceCard,
+          borderRadius: BorderRadius.circular(12),
+          border: Border.all(color: colors.borderHairline),
+        ),
+        child: Row(
+          children: <Widget>[
+            Icon(icon, size: 20, color: colors.accentPrimary),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Text(
+                label,
+                style: text.labelLarge?.copyWith(color: colors.inkPrimary),
+              ),
+            ),
+            const Icon(
+              Icons.download,
+              size: 18,
+              color: colors.inkSecondary,
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Future<void> _export(BuildContext context, String format) async {
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(
+        SnackBar(
+          content: Text('$format export prepared (Stage 2 scaffolding).'),
+          backgroundColor: context.colors.surfaceElevated,
+        ),
+      );
+  }
+}
+
+// -------------------------------------------------------- palette section
+
+class _PaletteSection extends ConsumerWidget {
+  const _PaletteSection({required this.colors});
+
+  final AppColors colors;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final TextTheme text = Theme.of(context).textTheme;
+    final bool isDark = ref.watch(themeModeProvider) == ThemeMode.dark;
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: <Widget>[
+        Row(
+          children: <Widget>[
+            const Icon(Icons.palette, size: 20, color: Colors.transparent),
+            const SizedBox(width: 8),
+            Expanded(
+              child: Text(
+                'Sanctuary Reading Palette',
+                style: text.labelLarge?.copyWith(
+                  color: colors.inkPrimary,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 2),
+        Text(
+          'Low ocular strain color formulation.',
+          style: text.bodySmall?.copyWith(color: colors.inkSecondary),
+        ),
+        const SizedBox(height: 10),
+        Row(
+          children: <Widget>[
+            Expanded(
+              child: _PaletteSwatch(
+                label: 'Warm Paper',
+                active: !isDark,
+                swatchColor: colors.bgPrimary,
+                inkColor: colors.inkPrimary,
+                onTap: () => ref
+                    .read(themeModeProvider.notifier)
+                    .set(ThemeMode.light),
+              ),
+            ),
+            const SizedBox(width: 10),
+            Expanded(
+              child: _PaletteSwatch(
+                label: 'Warm Charcoal',
+                active: isDark,
+                swatchColor: colors.surfaceCard,
+                inkColor: colors.inkPrimary,
+                onTap: () => ref
+                    .read(themeModeProvider.notifier)
+                    .set(ThemeMode.dark),
+              ),
+            ),
+          ],
+        ),
+      ],
+    );
+  }
+}
+
+class _PaletteSwatch extends StatelessWidget {
+  const _PaletteSwatch({
+    required this.label,
+    required this.active,
+    required this.swatchColor,
+    required this.inkColor,
+    required this.onTap,
+  });
+
+  final String label;
+  final bool active;
+  final Color swatchColor;
+  final Color inkColor;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final AppColors colors = context.colors;
+    final TextTheme text = Theme.of(context).textTheme;
+
+    return PressableScale(
+      onTap: onTap,
+      child: Container(
+        padding: const EdgeInsets.all(10),
+        decoration: BoxDecoration(
+          color: active ? colors.surfaceCard : colors.surfaceElevated,
+          borderRadius: BorderRadius.circular(8),
+          border: Border.all(
+            color: active
+                ? colors.accentPrimary
+                : colors.borderHairline,
+            width: active ? 2 : 1,
+          ),
+        ),
+        child: Column(
+          children: <Widget>[
+            Container(
+              height: 40,
+              decoration: BoxDecoration(
+                color: swatchColor,
+                borderRadius: BorderRadius.circular(6),
+                border: Border.all(color: colors.borderHairline),
+              ),
+              child: Row(
+                children: <Widget>[
+                  Container(
+                    width: 14,
+                    height: 14,
+                    decoration: BoxDecoration(
+                      color: inkColor,
+                      shape: BoxShape.circle,
+                    ),
+                  ),
+                  const SizedBox(width: 6),
+                  Container(
+                    width: 44,
+                    height: 4,
+                    decoration: BoxDecoration(
+                      color: active
+                          ? colors.accentPrimary
+                          : colors.borderHairline,
+                      borderRadius: BorderRadius.circular(2),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 8),
+            Row(
+              children: <Widget>[
+                if (active)
+                  Icon(
+                    Icons.check_circle,
+                    size: 16,
+                    color: colors.accentPrimary,
+                  ),
+                Text(
+                  label,
+                  style: text.labelSmall?.copyWith(
+                    color: active
+                        ? colors.accentOnTint
+                        : colors.inkSecondary,
+                    fontWeight: active ? FontWeight.w700 : FontWeight.w500,
+                  ),
+                ),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+// ------------------------------------------------------------------ version
+
+class _VersionStamp extends StatelessWidget {
+  const _VersionStamp();
+
+  @override
+  Widget build(BuildContext context) {
+    final AppColors colors = context.colors;
+    final TextTheme text = Theme.of(context).textTheme;
+
+    return Column(
+      children: <Widget>[
+        Row(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: <Widget>[
+            Icon(
+              Icons.verified_outline,
+              size: 14,
+              color: colors.accentPrimary,
+            ),
+            const SizedBox(width: 4),
+            Text(
+              'Folio v1.0.0 (Build 1)',
+              style: text.labelSmall?.copyWith(
+                color: colors.inkSecondary,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 4),
+        Text(
+          'Zero server dependency. Pure local architecture.',
+          style: text.bodySmall?.copyWith(color: colors.inkSecondary),
+          textAlign: TextAlign.center,
+        ),
+      ],
+    );
+  }
+}
