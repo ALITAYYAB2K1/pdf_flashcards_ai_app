@@ -15,6 +15,7 @@ import '../../core/models/flashcard_model.dart';
 import '../../core/theme/app_theme.dart';
 import '../../core/widgets/folio_ui.dart';
 import '../ai_generator/ai_provider.dart';
+import '../library/library_controller.dart';
 
 /// Holds one editable staged card before it is committed to SQLite.
 class StagedCard {
@@ -149,6 +150,7 @@ class _StagingReviewScreenState extends ConsumerState<StagingReviewScreen> {
     setState(() => _saving = true);
     try {
       final DatabaseHelper db = DatabaseHelper.instance;
+      final DateTime now = DateTime.now();
       final int deckId = await db.insertDeck(
         DeckModel(
           title: widget.deckTitle,
@@ -156,7 +158,6 @@ class _StagingReviewScreenState extends ConsumerState<StagingReviewScreen> {
           createdAt: now,
         ),
       );
-      final DateTime now = DateTime.now();
       final List<FlashcardModel> cards = <FlashcardModel>[];
       for (final StagedCard card in _cards) {
         cards.add(
@@ -447,6 +448,7 @@ class _SourceBanner extends StatelessWidget {
 
 class _StagedCardTile extends StatelessWidget {
   const _StagedCardTile({
+    super.key,
     required this.colors,
     required this.text,
     required this.card,
@@ -579,7 +581,7 @@ class _Field extends StatelessWidget {
               ),
             ),
           ],
-        ],
+        ),
         const SizedBox(height: 6),
         TextField(
           controller: controller,

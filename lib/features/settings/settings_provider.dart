@@ -13,8 +13,6 @@ import '../ai_generator/ai_provider.dart';
 class AiSettingsNotifier extends Notifier<AiSettings> {
   AiSettingsNotifier();
 
-  static const String _defaultModel = '';
-
   @override
   AiSettings build() {
     return const AiSettings(

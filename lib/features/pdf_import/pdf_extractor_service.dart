@@ -6,11 +6,12 @@
 /// chunk's starting `source_page`.
 library;
 
+import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:file_picker/file_picker.dart';
 import 'package:path/path.dart' as p;
-import 'package:syncfusion_flutter_pdf/src.dart';
+import 'package:syncfusion_flutter_pdf/pdf.dart';
 
 /// Threshold below which a PDF is treated as scanned / image-only.
 const int _scannedCharsPerPageThreshold = 25;
@@ -111,19 +112,22 @@ class PdfExtractorService {
   /// Lets the user pick a single `.pdf` via the system file picker.
   /// Returns `null` if the user cancelled.
   Future<PdfFileInfo?> pickPdf() async {
-    final FilePickerResult? result = await FilePicker.platform.pickFiles(
+    final PlatformFile? file = await FilePicker.pickFile(
       type: FileType.custom,
       allowedExtensions: <String>['pdf'],
-      allowMultiple: false,
     );
-    if (result == null || result.files.single.path == null) {
+    if (file == null) {
       return null;
     }
-    final PlatformFile file = result.files.single;
+    final String? path = file.path;
+    if (path == null) {
+      return null;
+    }
+    final int sizeBytes = file.lengthSync() ?? await file.length() ?? 0;
     return PdfFileInfo(
-      path: file.path!,
-      name: p.basename(file.path!),
-      sizeBytes: file.size,
+      path: path,
+      name: p.basename(path),
+      sizeBytes: sizeBytes,
     );
   }
 
@@ -148,10 +152,13 @@ class PdfExtractorService {
 
     try {
       final int totalPages = document.pages.count;
+      final PdfTextExtractor extractor = PdfTextExtractor(document);
       final List<PdfPageText> pages = <PdfPageText>[];
       for (int index = 0; index < totalPages; index++) {
-        final String pageText =
-            PdfTextExtractor.extractText(document.pages[index]) ?? '';
+        final String pageText = extractor.extractText(
+          startPageIndex: index,
+          endPageIndex: index,
+        );
         pages.add(PdfPageText(pageNumber: index + 1, text: pageText));
       }
       return PdfExtractionResult(
@@ -172,7 +179,8 @@ class PdfExtractorService {
     }
 
     // Flatten every word tagged with the page it appeared on.
-    final List<({String word, int page})> tagged = <{String word, int page}>[];
+    final List<({String word, int page})> tagged =
+        <({String word, int page})>[];
     for (final PdfPageText page in pages) {
       final List<String> words = page.text.split(RegExp(r'\s+'));
       for (final String word in words) {
@@ -188,7 +196,7 @@ class PdfExtractorService {
       final int end = (cursor + _wordsPerChunk).clamp(0, tagged.length);
       final List<({String word, int page})> slice =
           tagged.sublist(cursor, end);
-      final String text = slice.map((final dynamic w) => w.word).join(' ');
+      final String text = slice.map((dynamic w) => w.word).join(' ');
       chunks.add(
         PdfChunk(
           text: text,

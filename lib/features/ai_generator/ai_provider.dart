@@ -6,7 +6,7 @@
 library;
 
 import 'dart:convert';
-import 'dart:math';
+import 'dart:math' as math;
 
 import 'package:dio/dio.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
@@ -130,7 +130,6 @@ extension AiProviderPresetInfo on AiProviderPreset {
 
 /// Secure storage keys for AI settings.
 class _AiSettingsKeys {
-  static const String preset = 'ai_preset';
   static const String apiKey = 'ai_api_key';
   static const String customBaseUrl = 'ai_custom_base_url';
   static const String customModel = 'ai_custom_model';
@@ -202,7 +201,6 @@ class OpenAiCompatibleEngine implements FlashcardAiEngine {
     FlutterSecureStorage? storage,
   })  : _storage = storage ?? const FlutterSecureStorage(),
         _dio = client ?? Dio() {
-    _apiKey = apiKey;
     final base = preset.baseUrl ?? customBaseUrl;
     _baseUrl = base == null || base.isEmpty ? '' : base.replaceAll(RegExp(r'/+$'), '');
     _model = (customModel ?? preset.defaultModel).trim();
@@ -214,7 +212,6 @@ class OpenAiCompatibleEngine implements FlashcardAiEngine {
   final FlutterSecureStorage _storage;
   final Dio _dio;
 
-  String? _apiKey;
   String _baseUrl = '';
   String _model = '';
 
@@ -232,7 +229,6 @@ class OpenAiCompatibleEngine implements FlashcardAiEngine {
 
   /// Configure the engine from a saved [AiSettings].
   Future<void> configure(AiSettings settings) async {
-    _apiKey = settings.apiKey.isEmpty ? null : settings.apiKey;
     _baseUrl = settings.customBaseUrl ?? preset.baseUrl ?? '';
     _baseUrl = _baseUrl.replaceAll(RegExp(r'/+$'), '');
     _model = (settings.customModel ?? preset.defaultModel).trim();
@@ -277,7 +273,7 @@ class OpenAiCompatibleEngine implements FlashcardAiEngine {
       _chatUrl,
       <String, dynamic>{
         'model': _model,
-        'messages': <String, dynamic>[
+        'messages': <Map<String, dynamic>>[
           <String, dynamic>{'role': 'system', 'content': systemPrompt},
           <String, dynamic>{'role': 'user', 'content': userPrompt},
         ],
@@ -302,7 +298,7 @@ class OpenAiCompatibleEngine implements FlashcardAiEngine {
         _chatUrl,
         <String, dynamic>{
           'model': _model,
-          'messages': <String, dynamic>[
+          'messages': <Map<String, dynamic>>[
             <String, dynamic>{
               'role': 'user',
               'content': 'Reply with exactly: OK',
@@ -361,7 +357,7 @@ class OpenAiCompatibleEngine implements FlashcardAiEngine {
         if (!retryable || attempt == maxRetries) {
           rethrow;
         }
-        final int delay = (math.pow(2, attempt) as num).toInt() * 1000;
+        final int delay = math.pow(2, attempt).toInt() * 1000;
         await Future.delayed(Duration(milliseconds: delay));
       }
     }
@@ -416,7 +412,8 @@ class OpenAiCompatibleEngine implements FlashcardAiEngine {
         GeneratedCardDraft(
           front: front,
           back: back,
-          tag: (raw['tag'] as String?)?.trim().isNotEmpty
+          tag: raw['tag'] != null &&
+                  (raw['tag'] as String).trim().isNotEmpty
               ? (raw['tag'] as String).trim()
               : null,
           sourcePage: (raw['source_page'] as num?)?.toInt() ?? startPage,

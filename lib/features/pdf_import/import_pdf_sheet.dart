@@ -6,14 +6,12 @@
 /// generation is routed through `ai_provider` once a key is configured.
 library;
 
-import 'dart:io';
-
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../core/theme/app_theme.dart';
 import '../../core/widgets/folio_ui.dart';
-import '../ai_generator/ai_provider.dart' as ai;
+import '../ai_generator/ai_provider.dart';
 import '../pdf_import/pdf_extractor_service.dart';
 import '../settings/settings_provider.dart';
 
@@ -230,7 +228,7 @@ class _ImportPdfSheetState extends ConsumerState<ImportPdfSheet> {
       return;
     }
     final AiSettings settings = ref.read(aiSettingsProvider);
-    final ai.FlashcardAiEngine engine = ai.AiEngineFactory.forPreset(
+    final FlashcardAiEngine engine = AiEngineFactory.forPreset(
       preset: settings.preset,
       customBaseUrl: settings.customBaseUrl,
       customModel: settings.customModel,
@@ -265,11 +263,10 @@ class _ImportPdfSheetState extends ConsumerState<ImportPdfSheet> {
         case CardDensity.exam:
           targetCards = 40;
         case CardDensity.standard:
-        default:
           targetCards = 24;
       }
 
-      final List<ai.GeneratedCardDraft> allDrafts = <ai.GeneratedCardDraft>[];
+      final List<GeneratedCardDraft> allDrafts = <GeneratedCardDraft>[];
       final int chunks = (pageCount / 3).ceil(); // ~3 pages per chunk
       for (int chunk = 0; chunk < chunks; chunk++) {
         if (!mounted) {
@@ -284,7 +281,7 @@ class _ImportPdfSheetState extends ConsumerState<ImportPdfSheet> {
             'Placeholder textbook content for pages $chunkStart to '
             '${chunkStart + 2}. Key concepts include definitions, '
             'theorems and worked examples worth remembering.';
-        final List<ai.GeneratedCardDraft> drafts = await engine
+        final List<GeneratedCardDraft> drafts = await engine
             .generateFromChunk(
               dummyText,
               chunkStart,
@@ -483,7 +480,7 @@ class _PageRange extends StatelessWidget {
   final int totalPages;
   final int start;
   final int end;
-  final ValueChanged<int, int> onChanged;
+  final void Function(int start, int end) onChanged;
 
   @override
   Widget build(BuildContext context) {
@@ -567,20 +564,20 @@ class _PageRange extends StatelessWidget {
 class _RangePreset extends StatelessWidget {
   const _RangePreset(
     this.label,
-    this.key, [
+    this.presetId, [
     this.totalPages = 0,
     this.summary,
   ]);
 
   final String label;
-  final String key;
+  final String presetId;
   final int totalPages;
   final String? summary;
 
   @override
   Widget build(BuildContext context) {
     final AppColors colors = context.colors;
-    final bool selected = key == 'custom';
+    final bool selected = presetId == 'custom';
     return Expanded(
       child: TextButton(
         onPressed: () {},
@@ -767,7 +764,7 @@ class _StatusCard extends StatelessWidget {
                 ),
                 child: generating
                     ? Icon(
-                        Icons.neurology,
+                        Icons.psychology_outlined,
                         size: 12,
                         color: colors.accentOnTint,
                       )

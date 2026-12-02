@@ -6,6 +6,7 @@
 library;
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter_riverpod/legacy.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../core/theme/app_theme.dart';
@@ -763,7 +764,7 @@ class _AlgorithmSection extends StatelessWidget {
         Row(
           children: <Widget>[
             Icon(
-              Icons.neurology,
+              Icons.psychology_outlined,
               size: 20,
               color: colors.accentPrimary,
             ),
@@ -944,6 +945,17 @@ class _ExportSection extends StatelessWidget {
       ],
     );
   }
+
+  Future<void> _export(BuildContext context, String format) async {
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(
+        SnackBar(
+          content: Text('$format export prepared (Stage 2 scaffolding).'),
+          backgroundColor: context.colors.surfaceElevated,
+        ),
+      );
+  }
 }
 
 class _ExportRow extends StatelessWidget {
@@ -982,7 +994,7 @@ class _ExportRow extends StatelessWidget {
                 style: text.labelLarge?.copyWith(color: colors.inkPrimary),
               ),
             ),
-            const Icon(
+            Icon(
               Icons.download,
               size: 18,
               color: colors.inkSecondary,
@@ -991,17 +1003,6 @@ class _ExportRow extends StatelessWidget {
         ),
       ),
     );
-  }
-
-  Future<void> _export(BuildContext context, String format) async {
-    ScaffoldMessenger.of(context)
-      ..hideCurrentSnackBar()
-      ..showSnackBar(
-        SnackBar(
-          content: Text('$format export prepared (Stage 2 scaffolding).'),
-          backgroundColor: context.colors.surfaceElevated,
-        ),
-      );
   }
 }
 
@@ -1183,7 +1184,7 @@ class _VersionStamp extends StatelessWidget {
           mainAxisAlignment: MainAxisAlignment.center,
           children: <Widget>[
             Icon(
-              Icons.verified_outline,
+              Icons.verified_outlined,
               size: 14,
               color: colors.accentPrimary,
             ),
