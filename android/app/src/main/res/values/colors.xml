@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Botanical Sage Green, matching UI.md accentPrimary in light mode. -->
+    <color name="ic_launcher_background">#2F6B55</color>
+    <!-- Warm Sepia Paper, matching UI.md bgPrimary in light mode. -->
+    <!-- Warm Sepia Paper splash that matches the app background. -->
+    <color name="launch_background">#FBF6EC</color>
+</resources>

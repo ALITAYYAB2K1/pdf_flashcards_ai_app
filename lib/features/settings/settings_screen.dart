@@ -10,10 +10,12 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_riverpod/legacy.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../../core/backup/deck_backup_service.dart';
 import '../../core/theme/app_theme.dart';
 import '../../core/widgets/folio_ui.dart';
 import '../ai_generator/ai_provider.dart';
 import '../ai_generator/local_model_manager.dart';
+import '../library/library_controller.dart';
 import 'settings_provider.dart';
 
 /// Top-level entry: a bottom-sheet-sized settings page pushed onto the
@@ -29,17 +31,19 @@ class SettingsScreen extends ConsumerWidget {
     return Scaffold(
       backgroundColor: colors.bgPrimary,
       body: SafeArea(
+        bottom: false,
         child: Center(
           child: ConstrainedBox(
             constraints: const BoxConstraints(
               maxWidth: FolioSpacing.maxContentWidth,
             ),
-            child: Padding(
-              padding: const EdgeInsets.fromLTRB(
+            child: SingleChildScrollView(
+              physics: const AlwaysScrollableScrollPhysics(),
+              padding: EdgeInsets.fromLTRB(
                 FolioSpacing.screen,
                 6,
                 FolioSpacing.screen,
-                10,
+                MediaQuery.paddingOf(context).bottom + 32,
               ),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -187,10 +191,10 @@ class _PrivacyBanner extends StatelessWidget {
               color: colors.accentTint,
               borderRadius: BorderRadius.circular(8),
             ),
-            child: const Icon(
-              Icons.lock_reset,
+            child: Icon(
+              Icons.lock_outline,
               size: 20,
-              color: Colors.transparent,
+              color: colors.accentOnTint,
             ),
           ),
           const SizedBox(width: 12),
@@ -508,11 +512,7 @@ class _ModelCard extends StatelessWidget {
                 const SizedBox(height: 10),
                 Row(
                   children: <Widget>[
-                    Icon(
-                      Icons.data_saver_on,
-                      size: 16,
-                      color: colors.inkSecondary,
-                    ),
+                    Icon(Icons.storage, size: 16, color: colors.inkSecondary),
                     const SizedBox(width: 6),
                     Expanded(
                       child: Text(
@@ -849,7 +849,7 @@ class _LocalModelOption extends StatelessWidget {
             Row(
               children: <Widget>[
                 Icon(
-                  selected ? Icons.check_circle : Icons.radio_button_unchecked,
+                  selected ? Icons.check_circle : Icons.radio_button_off,
                   size: 18,
                   color: selected ? colors.accentPrimary : colors.inkSecondary,
                 ),
@@ -1012,7 +1012,7 @@ class _ApiKeyBox extends ConsumerWidget {
       children: <Widget>[
         Row(
           children: <Widget>[
-            const Icon(Icons.key, size: 20, color: Colors.transparent),
+            Icon(Icons.vpn_key, size: 20, color: colors.accentPrimary),
             const SizedBox(width: 8),
             Expanded(
               child: Text(
@@ -1123,7 +1123,7 @@ class _ApiKeyBox extends ConsumerWidget {
               child: const Row(
                 mainAxisSize: MainAxisSize.min,
                 children: <Widget>[
-                  Icon(Icons.network_ping, size: 16),
+                  Icon(Icons.speed, size: 16),
                   SizedBox(width: 6),
                   Text('Test Handshake'),
                 ],
@@ -1186,11 +1186,7 @@ class _AlgorithmSection extends StatelessWidget {
       children: <Widget>[
         Row(
           children: <Widget>[
-            Icon(
-              Icons.psychology_outlined,
-              size: 20,
-              color: colors.accentPrimary,
-            ),
+            Icon(Icons.auto_awesome, size: 20, color: colors.accentPrimary),
             const SizedBox(width: 8),
             Expanded(
               child: Text(
@@ -1325,13 +1321,13 @@ class _ThresholdRow extends StatelessWidget {
 
 // ----------------------------------------------------------------- export
 
-class _ExportSection extends StatelessWidget {
+class _ExportSection extends ConsumerWidget {
   const _ExportSection({required this.colors});
 
   final AppColors colors;
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context, WidgetRef ref) {
     final TextTheme text = Theme.of(context).textTheme;
 
     return Column(
@@ -1351,28 +1347,93 @@ class _ExportSection extends StatelessWidget {
         _ExportRow(
           icon: Icons.code,
           label: 'Export All Decks as JSON',
-          onTap: () => _export(context, 'json'),
+          onTap: () => _exportJson(context, ref),
         ),
         _ExportRow(
           icon: Icons.swap_horiz,
           label: 'Export to Anki (.apkg / CSV)',
-          onTap: () => _export(context, 'csv'),
+          onTap: () => _exportPlaceholder(context, 'csv'),
         ),
         _ExportRow(
           icon: Icons.backup,
           label: 'Snapshot SQLite Database',
-          onTap: () => _export(context, 'snapshot'),
+          onTap: () => _exportPlaceholder(context, 'snapshot'),
+        ),
+        const SizedBox(height: 8),
+        _ImportRow(onTap: () => _importJson(context, ref)),
+        const SizedBox(height: 6),
+        Text(
+          'JSON backups include every card and its FSRS scheduling state. '
+          'Restoring is fully offline and never touches a server.',
+          style: text.labelSmall?.copyWith(
+            color: colors.inkSecondary,
+            height: 1.4,
+          ),
         ),
       ],
     );
   }
 
-  Future<void> _export(BuildContext context, String format) async {
+  Future<void> _exportJson(BuildContext context, WidgetRef ref) async {
+    try {
+      final int decks = await const DeckBackupService().shareExport();
+      if (!context.mounted) {
+        return;
+      }
+      _backupSnack(
+        context,
+        decks == 0
+            ? 'There are no decks to export yet.'
+            : 'Shared $decks ${decks == 1 ? 'deck' : 'decks'} as JSON.',
+      );
+    } catch (_) {
+      if (!context.mounted) {
+        return;
+      }
+      _backupSnack(context, 'Could not export the JSON backup.');
+    }
+  }
+
+  Future<void> _importJson(BuildContext context, WidgetRef ref) async {
+    try {
+      final BackupImportResult? result = await const DeckBackupService()
+          .importFromPicker();
+      if (result == null) {
+        return;
+      }
+      await ref.read(libraryControllerProvider.notifier).refresh();
+      if (!context.mounted) {
+        return;
+      }
+      _backupSnack(
+        context,
+        'Restored ${result.decks} '
+        '${result.decks == 1 ? 'deck' : 'decks'} and ${result.cards} '
+        '${result.cards == 1 ? 'card' : 'cards'}.',
+      );
+    } on BackupFormatException catch (error) {
+      if (!context.mounted) {
+        return;
+      }
+      _backupSnack(context, error.message);
+    } catch (_) {
+      if (!context.mounted) {
+        return;
+      }
+      _backupSnack(context, 'Could not restore that JSON backup.');
+    }
+  }
+
+  void _exportPlaceholder(BuildContext context, String format) {
+    _backupSnack(context, '$format export prepared (Stage 2 scaffolding).');
+  }
+
+  void _backupSnack(BuildContext context, String message) {
     ScaffoldMessenger.of(context)
       ..hideCurrentSnackBar()
       ..showSnackBar(
         SnackBar(
-          content: Text('$format export prepared (Stage 2 scaffolding).'),
+          content: Text(message),
           backgroundColor: context.colors.surfaceElevated,
         ),
       );
@@ -1423,6 +1484,49 @@ class _ExportRow extends StatelessWidget {
   }
 }
 
+class _ImportRow extends StatelessWidget {
+  const _ImportRow({required this.onTap});
+
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final AppColors colors = context.colors;
+    final TextTheme text = Theme.of(context).textTheme;
+
+    return PressableScale(
+      onTap: onTap,
+      child: Container(
+        height: 46,
+        padding: const EdgeInsets.symmetric(horizontal: 14),
+        decoration: BoxDecoration(
+          color: colors.accentTint.withValues(alpha: 0.5),
+          borderRadius: BorderRadius.circular(12),
+          border: Border.all(
+            color: colors.accentPrimary.withValues(alpha: 0.45),
+          ),
+        ),
+        child: Row(
+          children: <Widget>[
+            Icon(Icons.restore, size: 20, color: colors.accentOnTint),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Text(
+                'Import Backup (.json)',
+                style: text.labelLarge?.copyWith(
+                  color: colors.accentOnTint,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ),
+            Icon(Icons.upload_file, size: 18, color: colors.accentOnTint),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
 // -------------------------------------------------------- palette section
 
 class _PaletteSection extends ConsumerWidget {
@@ -1440,7 +1544,7 @@ class _PaletteSection extends ConsumerWidget {
       children: <Widget>[
         Row(
           children: <Widget>[
-            const Icon(Icons.palette, size: 20, color: Colors.transparent),
+            Icon(Icons.color_lens, size: 20, color: colors.accentPrimary),
             const SizedBox(width: 8),
             Expanded(
               child: Text(
@@ -1595,7 +1699,7 @@ class _VersionStamp extends StatelessWidget {
           mainAxisAlignment: MainAxisAlignment.center,
           children: <Widget>[
             Icon(
-              Icons.verified_outlined,
+              Icons.check_circle_outline,
               size: 14,
               color: colors.accentPrimary,
             ),

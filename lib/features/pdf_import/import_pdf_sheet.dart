@@ -10,11 +10,13 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../core/theme/app_theme.dart';
+import '../../core/utils/screen_keep_awake.dart';
 import '../../core/widgets/folio_ui.dart';
 import '../ai_generator/ai_provider.dart';
 import '../ai_generator/local_model_manager.dart';
 import '../pdf_import/pdf_extractor_service.dart';
 import '../settings/settings_provider.dart';
+import '../staging/staging_review_screen.dart';
 
 /// Route the library FAB to this sheet.
 class ImportPdfSheet extends ConsumerStatefulWidget {
@@ -58,7 +60,8 @@ class _ImportPdfSheetState extends ConsumerState<ImportPdfSheet> {
           constraints: const BoxConstraints(
             maxWidth: FolioSpacing.maxContentWidth,
           ),
-          child: Padding(
+          child: SingleChildScrollView(
+            physics: const AlwaysScrollableScrollPhysics(),
             padding: const EdgeInsets.fromLTRB(20, 4, 20, 24),
             child: Column(
               mainAxisSize: MainAxisSize.min,
@@ -96,7 +99,7 @@ class _ImportPdfSheetState extends ConsumerState<ImportPdfSheet> {
                 _SegmentedGroup(
                   colors: colors,
                   text: text,
-                  icon: Icons.density_medium,
+                  icon: Icons.layers,
                   title: 'Card Density',
                   subtitle: 'Depth vs. pace',
                   items: CardDensity.values,
@@ -262,11 +265,30 @@ class _ImportPdfSheetState extends ConsumerState<ImportPdfSheet> {
       _error = null;
     });
 
+    // On-device llamadart runs can take minutes; stop Android from dimming
+    // the screen (and throttling the CPU/GPU) mid-generation.
+    await ScreenKeepAwake.enable();
+
     try {
       final int total = _result!.totalPages;
       final int startPage = ((_rangeStart / 100) * total).round() + 1;
       final int endPage = ((_rangeEnd / 100) * total).round();
-      final int pageCount = (endPage - startPage + 1).clamp(1, total);
+
+      final List<PdfPageText> selectedPages = _result!.pages
+          .where(
+            (PdfPageText page) =>
+                page.pageNumber >= startPage && page.pageNumber <= endPage,
+          )
+          .toList(growable: false);
+      final List<PdfChunk> chunks = _extractor.chunkPages(selectedPages);
+      if (chunks.isEmpty) {
+        setState(() {
+          _generating = false;
+          _error = 'No selectable text was found in the selected page range.';
+          _status = 'Nothing to generate.';
+        });
+        return;
+      }
 
       // Determine target cards from density.
       int targetCards;
@@ -283,25 +305,24 @@ class _ImportPdfSheetState extends ConsumerState<ImportPdfSheet> {
       final Duration chunkTimeout = settings.preset == AiProviderPreset.onDevice
           ? const Duration(minutes: 10)
           : const Duration(seconds: 30);
-      final int chunks = (pageCount / 3).ceil(); // ~3 pages per chunk
-      for (int chunk = 0; chunk < chunks; chunk++) {
+      final int perChunkCards = (targetCards / chunks.length)
+          .ceil()
+          .clamp(1, targetCards)
+          .toInt();
+      for (int index = 0; index < chunks.length; index++) {
         if (!mounted) {
           return;
         }
         setState(() {
-          _progress = (chunk / chunks).clamp(0.0, 1.0);
-          _status = 'Analyzing chunk ${chunk + 1} of $chunks…';
+          _progress = (index / chunks.length).clamp(0.0, 1.0);
+          _status = 'Analyzing chunk ${index + 1} of ${chunks.length}…';
         });
-        final int chunkStart = startPage + (chunk * 3);
-        final String dummyText =
-            'Placeholder textbook content for pages $chunkStart to '
-            '${chunkStart + 2}. Key concepts include definitions, '
-            'theorems and worked examples worth remembering.';
+        final PdfChunk chunk = chunks[index];
         final List<GeneratedCardDraft> drafts = await engine
             .generateFromChunk(
-              dummyText,
-              chunkStart,
-              targetCards: targetCards ~/ chunks,
+              chunk.text,
+              chunk.startPage,
+              targetCards: perChunkCards,
               style: _style,
             )
             .timeout(chunkTimeout);
@@ -310,12 +331,30 @@ class _ImportPdfSheetState extends ConsumerState<ImportPdfSheet> {
       if (!mounted) {
         return;
       }
+      if (allDrafts.isEmpty) {
+        setState(() {
+          _generating = false;
+          _error = 'The AI engine returned no usable cards.';
+          _status = 'Generation finished with no cards.';
+        });
+        return;
+      }
       setState(() {
         _progress = 1.0;
         _status = 'Drafted ${allDrafts.length} cards.';
         _generating = false;
       });
-      // TODO Stage 2b: push staged drafts to StagingReviewScreen.
+
+      final String sourceFilename = _file!.name;
+      Navigator.of(context).pushReplacement<void, void>(
+        MaterialPageRoute<void>(
+          builder: (BuildContext _) => StagingReviewScreen(
+            deckTitle: _titleFromFilename(sourceFilename),
+            sourceFilename: sourceFilename,
+            drafts: allDrafts,
+          ),
+        ),
+      );
     } catch (error) {
       if (!mounted) {
         return;
@@ -325,7 +364,20 @@ class _ImportPdfSheetState extends ConsumerState<ImportPdfSheet> {
         _error = 'Generation failed: $error';
         _status = 'Generation failed.';
       });
+    } finally {
+      await ScreenKeepAwake.disable();
     }
+  }
+
+  String _titleFromFilename(String filename) {
+    final String withoutExtension = filename.replaceFirst(
+      RegExp(r'\.pdf$', caseSensitive: false),
+      '',
+    );
+    final String cleaned = withoutExtension
+        .replaceAll(RegExp(r'[_-]+'), ' ')
+        .trim();
+    return cleaned.isEmpty ? 'Imported PDF' : cleaned;
   }
 }
 
@@ -770,7 +822,7 @@ class _StatusCard extends StatelessWidget {
                 ),
                 child: generating
                     ? Icon(
-                        Icons.psychology_outlined,
+                        Icons.auto_awesome,
                         size: 12,
                         color: colors.accentOnTint,
                       )

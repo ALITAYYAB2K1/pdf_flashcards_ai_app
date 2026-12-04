@@ -18,11 +18,19 @@ import 'fsrs_service.dart';
 /// layered index cards, tactile 3D flip, cloze rendering and the four tonal
 /// FSRS rating buttons.
 class StudyScreen extends ConsumerStatefulWidget {
-  const StudyScreen({super.key, this.deckId, this.deckTitle});
+  const StudyScreen({
+    super.key,
+    this.deckId,
+    this.deckTitle,
+    this.cram = false,
+  });
 
   /// Null studies every due card in the library.
   final int? deckId;
   final String? deckTitle;
+
+  /// Reviews every card in the deck without changing FSRS intervals.
+  final bool cram;
 
   @override
   ConsumerState<StudyScreen> createState() => _StudyScreenState();
@@ -74,8 +82,16 @@ class _StudyScreenState extends ConsumerState<StudyScreen>
       _error = null;
     });
     try {
-      final List<FlashcardModel> cards = await DatabaseHelper.instance
-          .loadDueCards(deckId: widget.deckId);
+      final DatabaseHelper database = DatabaseHelper.instance;
+      final int? deckId = widget.deckId;
+      final List<FlashcardModel> cards;
+      if (widget.cram) {
+        cards = deckId == null
+            ? await database.loadAllCards()
+            : await database.loadDeckCards(deckId);
+      } else {
+        cards = await database.loadDueCards(deckId: deckId);
+      }
       if (!mounted) {
         return;
       }
@@ -118,7 +134,9 @@ class _StudyScreenState extends ConsumerState<StudyScreen>
     final FlashcardModel card = _queue[_index];
     setState(() => _saving = true);
     try {
-      await _fsrs.rate(card, rating);
+      if (!widget.cram) {
+        await _fsrs.rate(card, rating);
+      }
       if (!mounted) {
         return;
       }
@@ -553,7 +571,7 @@ class _CardFace extends StatelessWidget {
                     ? 'p. —'
                     : 'p. ${card.sourcePage}',
                 tone: PillTone.neutral,
-                icon: Icons.auto_stories_outlined,
+                icon: Icons.auto_stories,
                 padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
                 style: text.labelSmall,
               ),
@@ -693,11 +711,7 @@ class _StudyContextRow extends StatelessWidget {
 
     return Row(
       children: <Widget>[
-        Icon(
-          Icons.library_books_outlined,
-          size: 16,
-          color: colors.inkSecondary,
-        ),
+        Icon(Icons.library_books, size: 16, color: colors.inkSecondary),
         const SizedBox(width: 6),
         Expanded(
           child: Text(
@@ -949,7 +963,7 @@ class _NothingDue extends StatelessWidget {
                   ),
                 ),
                 child: Icon(
-                  Icons.check_rounded,
+                  Icons.check_circle_outline,
                   size: 26,
                   color: colors.accentOnTint,
                 ),
@@ -1045,7 +1059,7 @@ class _SessionComplete extends StatelessWidget {
                     ),
                   ),
                   child: Icon(
-                    Icons.auto_stories_outlined,
+                    Icons.auto_stories,
                     size: 26,
                     color: colors.accentOnTint,
                   ),

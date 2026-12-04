@@ -95,6 +95,15 @@ class DatabaseHelper {
     return db.insert('decks', deck.toMap());
   }
 
+  Future<List<DeckModel>> loadDecks() async {
+    final Database db = await database;
+    final List<Map<String, Object?>> rows = await db.query(
+      'decks',
+      orderBy: 'created_at DESC, id DESC',
+    );
+    return rows.map(DeckModel.fromMap).toList();
+  }
+
   Future<bool> hasDecks() async {
     final Database db = await database;
     final List<Map<String, Object?>> rows = await db.rawQuery(
@@ -189,6 +198,42 @@ class DatabaseHelper {
       batch.insert('cards', card.toMap());
     }
     await batch.commit(noResult: true);
+  }
+
+  Future<List<FlashcardModel>> loadAllCards() async {
+    final Database db = await database;
+    final List<Map<String, Object?>> rows = await db.query(
+      'cards',
+      orderBy: 'deck_id ASC, source_page ASC, id ASC',
+    );
+    return rows.map(FlashcardModel.fromMap).toList();
+  }
+
+  /// Rewrites the editable fields of an existing card (including FSRS state).
+  Future<void> updateCard(FlashcardModel card) async {
+    final int? id = card.id;
+    if (id == null) {
+      return;
+    }
+    final Database db = await database;
+    await db.update(
+      'cards',
+      card.toMap(),
+      where: 'id = ?',
+      whereArgs: <Object?>[id],
+    );
+  }
+
+  Future<void> deleteCard(int cardId) async {
+    final Database db = await database;
+    await db.transaction((Transaction txn) async {
+      await txn.delete(
+        'review_logs',
+        where: 'card_id = ?',
+        whereArgs: <Object?>[cardId],
+      );
+      await txn.delete('cards', where: 'id = ?', whereArgs: <Object?>[cardId]);
+    });
   }
 
   Future<int> countDueCards({int? deckId, DateTime? now}) async {

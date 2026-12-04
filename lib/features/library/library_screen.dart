@@ -4,8 +4,10 @@ import 'package:material_ui/material_ui.dart';
 import '../../core/models/deck_model.dart';
 import '../../core/theme/app_theme.dart';
 import '../../core/widgets/folio_ui.dart';
+import '../pdf_import/import_pdf_sheet.dart';
 import '../settings/settings_screen.dart';
 import '../study/study_screen.dart';
+import 'deck_detail_screen.dart';
 import 'library_controller.dart';
 
 /// Library Home — the app's only entry point.
@@ -155,11 +157,7 @@ class _LibraryHeader extends ConsumerWidget {
                       color: colors.accentPrimary.withValues(alpha: 0.3),
                     ),
                   ),
-                  child: Icon(
-                    Icons.spa_outlined,
-                    size: 18,
-                    color: colors.accentOnTint,
-                  ),
+                  child: Icon(Icons.spa, size: 18, color: colors.accentOnTint),
                 ),
                 const SizedBox(width: 12),
                 Column(
@@ -248,8 +246,8 @@ class _ThemeToggle extends ConsumerWidget {
           child: Row(
             mainAxisSize: MainAxisSize.min,
             children: <Widget>[
-              slot(icon: Icons.light_mode_outlined, active: !isDark),
-              slot(icon: Icons.dark_mode_outlined, active: isDark),
+              slot(icon: Icons.light_mode, active: !isDark),
+              slot(icon: Icons.dark_mode, active: isDark),
             ],
           ),
         ),
@@ -266,7 +264,7 @@ class _SanctuaryRow extends StatelessWidget {
     final AppColors colors = context.colors;
     return Row(
       children: <Widget>[
-        Icon(Icons.spa_outlined, size: 18, color: colors.accentPrimary),
+        Icon(Icons.spa, size: 18, color: colors.accentPrimary),
         const SizedBox(width: 6),
         const Eyebrow('Study Sanctuary'),
         const Spacer(),
@@ -315,7 +313,7 @@ class _TodayFocusCard extends ConsumerWidget {
                 label: snapshot.activity.streakDays > 0
                     ? '${snapshot.activity.streakDays}d Streak'
                     : 'Start streak',
-                icon: Icons.eco_outlined,
+                icon: Icons.eco,
                 tone: PillTone.tint,
                 padding: const EdgeInsets.symmetric(
                   horizontal: 12,
@@ -349,7 +347,7 @@ class _TodayFocusCard extends ConsumerWidget {
           const SizedBox(height: 20),
           _PrimaryAction(
             label: 'Start Daily Review',
-            icon: Icons.play_arrow_rounded,
+            icon: Icons.play_arrow,
             badge: '$due Due',
             enabled: due > 0,
             onTap: () {
@@ -597,8 +595,12 @@ class _DeckCard extends ConsumerWidget {
     final bool hasDue = deck.dueCards > 0;
 
     return FolioCard(
-      onTap: () =>
-          _startStudy(context, ref, deckId: deck.id, deckTitle: deck.title),
+      onTap: () => Navigator.of(context).push<void>(
+        MaterialPageRoute<void>(
+          builder: (BuildContext _) =>
+              DeckDetailScreen(deckId: deck.id, deckTitle: deck.title),
+        ),
+      ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: <Widget>[
@@ -634,11 +636,7 @@ class _DeckCard extends ConsumerWidget {
           const SizedBox(height: 8),
           Row(
             children: <Widget>[
-              Icon(
-                Icons.auto_stories_outlined,
-                size: 15,
-                color: colors.inkSecondary,
-              ),
+              Icon(Icons.auto_stories, size: 15, color: colors.inkSecondary),
               const SizedBox(width: 6),
               Expanded(
                 child: Text(
@@ -779,7 +777,7 @@ class _EmptyState extends ConsumerWidget {
                 ),
               ),
               child: Icon(
-                Icons.auto_stories_outlined,
+                Icons.auto_stories,
                 size: 24,
                 color: colors.accentOnTint,
               ),
@@ -805,7 +803,7 @@ class _EmptyState extends ConsumerWidget {
               onPressed: () => ref
                   .read(libraryControllerProvider.notifier)
                   .loadSampleChapter(),
-              icon: const Icon(Icons.auto_awesome_outlined, size: 18),
+              icon: const Icon(Icons.auto_awesome, size: 18),
               label: const Text('Load Sample Chapter'),
             ),
           ),
@@ -921,7 +919,7 @@ void _showDeckOptions(BuildContext context, WidgetRef ref, DeckSummary deck) {
                   ),
                   const SizedBox(height: 16),
                   _SheetAction(
-                    icon: Icons.play_arrow_rounded,
+                    icon: Icons.play_arrow,
                     label: 'Study this deck',
                     onTap: () {
                       Navigator.of(sheetContext).pop();
@@ -1045,16 +1043,16 @@ Future<void> _confirmDelete(
 
 // ---------------------------------------------------------------------- FAB
 
-class _ImportFab extends ConsumerWidget {
+class _ImportFab extends StatelessWidget {
   const _ImportFab();
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  Widget build(BuildContext context) {
     final AppColors colors = context.colors;
     final TextTheme text = Theme.of(context).textTheme;
 
     return FloatingActionButton.extended(
-      onPressed: () => _showImportSheet(context, ref),
+      onPressed: () => _showImportSheet(context),
       backgroundColor: colors.accentPrimary,
       foregroundColor: colors.onAccent,
       elevation: 0,
@@ -1062,7 +1060,7 @@ class _ImportFab extends ConsumerWidget {
       shape: StadiumBorder(
         side: BorderSide(color: colors.accentDeep.withValues(alpha: 0.35)),
       ),
-      icon: const Icon(Icons.note_add_outlined, size: 20),
+      icon: const Icon(Icons.note_add, size: 20),
       label: Text(
         'Import PDF',
         style: text.labelLarge?.copyWith(color: colors.onAccent),
@@ -1071,66 +1069,11 @@ class _ImportFab extends ConsumerWidget {
   }
 }
 
-void _showImportSheet(BuildContext context, WidgetRef ref) {
+void _showImportSheet(BuildContext context) {
   showModalBottomSheet<void>(
     context: context,
-    showDragHandle: true,
-    builder: (BuildContext sheetContext) {
-      final AppColors colors = sheetContext.colors;
-      final TextTheme text = Theme.of(sheetContext).textTheme;
-      return SafeArea(
-        top: false,
-        child: Center(
-          widthFactor: 1,
-          heightFactor: 1,
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(
-              maxWidth: FolioSpacing.maxContentWidth,
-            ),
-            child: Padding(
-              padding: const EdgeInsets.fromLTRB(20, 4, 20, 24),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: <Widget>[
-                  const Eyebrow('New chapter deck'),
-                  const SizedBox(height: 2),
-                  Text('Import PDF', style: text.headlineMedium),
-                  const SizedBox(height: 8),
-                  Text(
-                    'Stage 2 adds on-device PDF parsing and AI card '
-                    'generation. Stage 1 already covers the library, FSRS '
-                    'scheduling and the study loop.',
-                    style: text.bodyMedium?.copyWith(
-                      color: colors.inkSecondary,
-                    ),
-                  ),
-                  const SizedBox(height: 16),
-                  _SheetAction(
-                    icon: Icons.auto_awesome_outlined,
-                    label: 'Load Sample Chapter',
-                    onTap: () {
-                      Navigator.of(sheetContext).pop();
-                      ref
-                          .read(libraryControllerProvider.notifier)
-                          .loadSampleChapter();
-                    },
-                  ),
-                  const SizedBox(height: 10),
-                  SizedBox(
-                    height: 46,
-                    child: FilledButton(
-                      onPressed: () => Navigator.of(sheetContext).pop(),
-                      child: const Text('Got it'),
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ),
-        ),
-      );
-    },
+    isScrollControlled: true,
+    builder: (BuildContext _) => const ImportPdfSheet(),
   );
 }
 

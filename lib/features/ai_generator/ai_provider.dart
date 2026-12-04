@@ -83,7 +83,7 @@ enum AiProviderPreset { gemini, groq, openrouter, custom, onDevice }
 
 extension AiProviderPresetInfo on AiProviderPreset {
   String get label => switch (this) {
-    AiProviderPreset.gemini => 'Gemini 1.5 Flash (Free Tier)',
+    AiProviderPreset.gemini => 'Gemini 3.5 Flash Lite (Free Tier)',
     AiProviderPreset.groq => 'Groq Free API',
     AiProviderPreset.openrouter => 'OpenRouter Community Models',
     AiProviderPreset.custom => 'Custom / Local Ollama',
@@ -92,10 +92,10 @@ extension AiProviderPresetInfo on AiProviderPreset {
 
   String get subtitle => switch (this) {
     AiProviderPreset.gemini => 'Google AI Studio',
-    AiProviderPreset.groq => 'Llama-3.3 70B',
+    AiProviderPreset.groq => 'GPT-OSS 20B',
     AiProviderPreset.openrouter => 'Multi-Provider',
     AiProviderPreset.custom => 'localhost:11434',
-    AiProviderPreset.onDevice => 'Zero latency network hops',
+    AiProviderPreset.onDevice => 'Private llama.cpp GGUF inference',
   };
 
   /// Default base URL for OpenAI-compatible endpoints. `null` means the
