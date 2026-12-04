@@ -633,6 +633,12 @@ class _LocalModelCardState extends ConsumerState<_LocalModelCard> {
         _downloaded.add(model.id);
       });
       _showSnack('${model.displayName} is ready for offline generation.');
+    } on LocalModelDownloadException catch (error) {
+      if (!mounted) {
+        return;
+      }
+      setState(() => _error = error.message);
+      _showSnack(error.message);
     } on DioException catch (error) {
       if (!mounted) {
         return;
@@ -640,19 +646,13 @@ class _LocalModelCardState extends ConsumerState<_LocalModelCard> {
       if (CancelToken.isCancel(error)) {
         _showSnack('Download canceled.');
       } else {
-        setState(() {
-          _error =
-              'Could not download ${model.displayName}. Check the '
-              'connection and try again.';
-        });
+        setState(() => _error = 'Download failed: ${error.message ?? error}');
       }
-    } catch (_) {
+    } catch (error) {
       if (mounted) {
-        setState(() {
-          _error =
-              'Could not download ${model.displayName}. Check the '
-              'connection and try again.';
-        });
+        setState(
+          () => _error = 'Could not download ${model.displayName}: $error',
+        );
       }
     } finally {
       if (mounted) {

@@ -63,7 +63,7 @@ class LocalModelInfo {
       id: 'gemma-3-1b-it-q4km',
       displayName: 'Gemma 3 1B',
       fileName: 'gemma-3-1b-it-Q4_K_M.gguf',
-      downloadUrl: 'https://huggingface.co/unsloth/gemma-3-1b-it-GGUF/resolve/main/gemma-3-1b-it-Q4_K_M.gguf',
+      downloadUrl: 'https://huggingface.co/ggml-org/gemma-3-1b-it-GGUF/resolve/main/gemma-3-1b-it-Q4_K_M.gguf',
       sizeLabel: '0.9 GB',
       approxBytes: 900_000_000,
       description:
@@ -86,6 +86,16 @@ class LocalModelInfo {
 
 /// Progress callback for model downloads: received and total bytes.
 typedef LocalModelProgressCallback = void Function(int received, int total);
+
+/// A download failure with a user-readable reason (HTTP status or network).
+class LocalModelDownloadException implements Exception {
+  const LocalModelDownloadException(this.message);
+
+  final String message;
+
+  @override
+  String toString() => message;
+}
 
 /// Downloads and deletes GGUF files in the app support directory.
 class LocalModelManager {
@@ -145,7 +155,10 @@ class LocalModelManager {
         partialPath,
         cancelToken: cancelToken,
         onReceiveProgress: onProgress,
-        options: Options(receiveTimeout: const Duration(minutes: 15)),
+        options: Options(
+          connectTimeout: const Duration(seconds: 30),
+          receiveTimeout: const Duration(minutes: 15),
+        ),
       );
 
       final File targetFile = File(targetPath);
@@ -153,15 +166,86 @@ class LocalModelManager {
         await targetFile.delete();
       }
       await partialFile.rename(targetPath);
-    } catch (_) {
+    } catch (error) {
       if (await partialFile.exists()) {
         try {
           await partialFile.delete();
         } catch (_) {
-          // Best-effort cleanup; the original error is rethrown below.
+          // Best-effort cleanup; the original error is surfaced below.
         }
       }
-      rethrow;
+      // Cancellation keeps its DioException so callers can recognise it.
+      if (error is DioException && CancelToken.isCancel(error)) {
+        rethrow;
+      }
+      if (error is DioException) {
+        throw LocalModelDownloadException(_describeDownloadError(error, model));
+      }
+      if (error is SocketException) {
+        throw LocalModelDownloadException(
+          'Network error while downloading ${model.displayName}: '
+          '${error.osError?.message ?? error.message}.',
+        );
+      }
+      throw LocalModelDownloadException(
+        'Download of ${model.displayName} failed: $error',
+      );
+    }
+  }
+
+  static String _describeDownloadError(
+    DioException error,
+    LocalModelInfo model,
+  ) {
+    final Uri uri = error.requestOptions.uri;
+    final String host = uri.host.isEmpty ? uri.toString() : uri.host;
+    final int? status = error.response?.statusCode;
+
+    if (status != null) {
+      final String reason = (error.response?.statusMessage ?? '').trim();
+      final String suffix = reason.isEmpty ? '' : ' $reason';
+      final String hint = switch (status) {
+        401 ||
+        403 => ' The file is gated or its URL moved — update the model source.',
+        404 => ' The file was not found at this URL.',
+        >= 500 => ' The server is unavailable; try again shortly.',
+        _ => '',
+      };
+      return 'HTTP $status$suffix while downloading '
+          '${model.displayName} from $host.$hint';
+    }
+
+    switch (error.type) {
+      case DioExceptionType.connectionTimeout:
+        return 'Connection timeout while contacting $host. Check your '
+            'internet connection and try again.';
+      case DioExceptionType.sendTimeout:
+      case DioExceptionType.receiveTimeout:
+      case DioExceptionType.transformTimeout:
+        return 'Download timed out from $host. Try again on a stable '
+            'Wi-Fi connection.';
+      case DioExceptionType.badCertificate:
+        return 'Secure connection to $host failed (TLS certificate '
+            'rejected).';
+      case DioExceptionType.connectionError:
+      case DioExceptionType.unknown:
+        final Object? inner = error.error;
+        if (inner is SocketException) {
+          final String socketReason = inner.osError?.message ?? inner.message;
+          if (socketReason.toLowerCase().contains('failed host lookup') ||
+              socketReason.toLowerCase().contains('nodename nor servname')) {
+            return 'No internet permission/DNS lookup failed for $host '
+                '($socketReason).';
+          }
+          return 'Network error ($socketReason) while contacting $host.';
+        }
+        return 'Network error while contacting $host: '
+            '${error.message ?? 'no connection'}.';
+      case DioExceptionType.badResponse:
+        return 'Unexpected response from $host: '
+            '${error.message ?? 'no response body'}.';
+      case DioExceptionType.cancel:
+        return 'Download of ${model.displayName} was canceled.';
     }
   }
 
