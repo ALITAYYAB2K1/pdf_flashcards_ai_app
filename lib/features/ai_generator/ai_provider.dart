@@ -83,7 +83,7 @@ enum AiProviderPreset { gemini, groq, openrouter, custom, onDevice }
 
 extension AiProviderPresetInfo on AiProviderPreset {
   String get label => switch (this) {
-    AiProviderPreset.gemini => 'Gemini 3.5 Flash Lite (Free Tier)',
+    AiProviderPreset.gemini => 'Gemini 2.5 Flash (Free Tier)',
     AiProviderPreset.groq => 'Groq Free API',
     AiProviderPreset.openrouter => 'OpenRouter Community Models',
     AiProviderPreset.custom => 'Custom / Local Ollama',
@@ -92,8 +92,8 @@ extension AiProviderPresetInfo on AiProviderPreset {
 
   String get subtitle => switch (this) {
     AiProviderPreset.gemini => 'Google AI Studio',
-    AiProviderPreset.groq => 'GPT-OSS 20B',
-    AiProviderPreset.openrouter => 'Multi-Provider',
+    AiProviderPreset.groq => 'Llama 3.1 8B Instant',
+    AiProviderPreset.openrouter => 'Free Auto-Router',
     AiProviderPreset.custom => 'localhost:11434',
     AiProviderPreset.onDevice => 'Private llama.cpp GGUF inference',
   };
@@ -111,11 +111,17 @@ extension AiProviderPresetInfo on AiProviderPreset {
 
   /// Default model name for the preset.
   String get defaultModel => switch (this) {
-    AiProviderPreset.gemini => 'gemini-3.5-flash-lite',
-    AiProviderPreset.groq => 'openai/gpt-oss-20b',
+    AiProviderPreset.gemini => 'gemini-2.5-flash',
+    AiProviderPreset.groq => 'llama-3.1-8b-instant',
     AiProviderPreset.openrouter => 'openrouter/free',
     AiProviderPreset.custom => '',
     AiProviderPreset.onDevice => 'Qwen3-1.7B-Instruct',
+  };
+
+  /// Models tried automatically when the default is not available (HTTP 404).
+  List<String> get fallbackModels => switch (this) {
+    AiProviderPreset.gemini => const <String>['gemini-2.5-flash-lite'],
+    _ => const <String>[],
   };
 
   /// Whether this preset requires a user-pasted API key.
@@ -139,6 +145,7 @@ class AiSettings {
     required this.apiKey,
     required this.customBaseUrl,
     required this.customModel,
+    this.selectedModels = const <AiProviderPreset, String>{},
   });
 
   final AiProviderPreset preset;
@@ -146,19 +153,211 @@ class AiSettings {
   final String? customBaseUrl;
   final String? customModel;
 
+  /// Model chosen from the live catalog, keyed by provider preset.
+  final Map<AiProviderPreset, String> selectedModels;
+
+  /// The chosen model for [provider], or `null` when the default applies.
+  String? selectedModelFor(AiProviderPreset provider) {
+    final String? value = selectedModels[provider]?.trim();
+    return value == null || value.isEmpty ? null : value;
+  }
+
+  /// The model ID that will actually be sent for the active preset.
+  String get activeModel {
+    if (preset == AiProviderPreset.custom) {
+      return selectedModelFor(preset) ?? customModel?.trim() ?? '';
+    }
+    return selectedModelFor(preset) ?? preset.defaultModel;
+  }
+
   AiSettings copyWith({
     AiProviderPreset? preset,
     String? apiKey,
     String? customBaseUrl,
     String? customModel,
+    Map<AiProviderPreset, String>? selectedModels,
   }) {
     return AiSettings(
       preset: preset ?? this.preset,
       apiKey: apiKey ?? this.apiKey,
       customBaseUrl: customBaseUrl ?? this.customBaseUrl,
       customModel: customModel ?? this.customModel,
+      selectedModels: selectedModels ?? this.selectedModels,
     );
   }
+}
+
+/// Thrown when the user cancels an in-flight generation.
+class GenerationCancelled implements Exception {
+  const GenerationCancelled();
+
+  @override
+  String toString() => 'Generation cancelled.';
+}
+
+/// Recovers every complete `{...}` object that looks like a flashcard.
+///
+/// Local models occasionally hit the token cap mid-array, leaving valid cards
+/// followed by a truncated tail. A balanced-brace scanner recovers the cards
+/// that did finish so one bad character never discards an entire chunk.
+/// String literals are skipped so braces inside a card's text stay harmless.
+List<dynamic> salvageCompleteCardObjects(String text) {
+  final List<dynamic> cards = <dynamic>[];
+  int cursor = 0;
+  while (cursor < text.length) {
+    final int start = text.indexOf('{', cursor);
+    if (start < 0) {
+      break;
+    }
+
+    int depth = 0;
+    bool inString = false;
+    bool escaped = false;
+    int end = -1;
+    for (int index = start; index < text.length; index += 1) {
+      final String char = text[index];
+      if (inString) {
+        if (escaped) {
+          escaped = false;
+        } else if (char == '\\') {
+          escaped = true;
+        } else if (char == '"') {
+          inString = false;
+        }
+        continue;
+      }
+      if (char == '"') {
+        inString = true;
+      } else if (char == '{') {
+        depth += 1;
+      } else if (char == '}') {
+        depth -= 1;
+        if (depth == 0) {
+          end = index;
+          break;
+        }
+      }
+    }
+
+    if (end == -1) {
+      // A truncated outer object never closes; try the next opening brace so
+      // complete card objects nested inside it still get recovered.
+      cursor = start + 1;
+      continue;
+    }
+
+    final String candidate = text.substring(start, end + 1);
+    bool added = false;
+    try {
+      final dynamic decoded = jsonDecode(candidate);
+      if (decoded is Map<String, dynamic> &&
+          (decoded.containsKey('front') || decoded.containsKey('back'))) {
+        cards.add(decoded);
+        added = true;
+      }
+    } on FormatException {
+      // Not a complete card object; keep scanning inside it.
+    }
+    cursor = added ? end + 1 : start + 1;
+  }
+  return cards;
+}
+
+/// Decodes a JSON payload into card maps, salvaging complete objects from a
+/// truncated response. Only throws when nothing at all can be recovered.
+List<dynamic> decodeCardPayload(String jsonText) {
+  dynamic decoded;
+  try {
+    decoded = jsonDecode(jsonText);
+  } on FormatException {
+    decoded = null;
+  }
+
+  if (decoded is Map<String, dynamic>) {
+    final dynamic cards = decoded['cards'];
+    if (cards is List<dynamic>) {
+      return cards;
+    }
+  } else if (decoded is List<dynamic>) {
+    return decoded;
+  }
+
+  final List<dynamic> salvaged = salvageCompleteCardObjects(jsonText);
+  if (salvaged.isEmpty) {
+    throw const FormatException(
+      'AI response was not valid JSON and no complete cards were recovered.',
+    );
+  }
+  return salvaged;
+}
+
+/// Error thrown when a remote provider rejects a request.
+///
+/// The [message] is already user-facing, so callers can show it verbatim.
+class AiRequestException implements Exception {
+  const AiRequestException(this.message, {this.statusCode});
+
+  final String message;
+  final int? statusCode;
+
+  @override
+  String toString() => message;
+}
+
+/// Turns a provider HTTP status and error body into a short, actionable line.
+String describeHttpError(int? statusCode, {dynamic data}) {
+  final String? detail = _bodyErrorMessage(data);
+  final String base = switch (statusCode) {
+    400 => 'HTTP 400 Bad request',
+    401 => 'HTTP 401 Invalid API key',
+    403 => 'HTTP 403 Access denied',
+    404 => 'HTTP 404 Model not available',
+    408 => 'HTTP 408 Request timeout',
+    413 => 'HTTP 413 Request too large',
+    422 => 'HTTP 422 Unprocessable request',
+    429 => 'HTTP 429 Rate limit reached',
+    final int value when value >= 500 => 'HTTP $value Server error',
+    _ =>
+      statusCode == null
+          ? 'Network request failed'
+          : 'HTTP $statusCode Request failed',
+  };
+  if (detail == null || detail.isEmpty) {
+    return base;
+  }
+  return '$base — $detail';
+}
+
+String? _bodyErrorMessage(dynamic data) {
+  dynamic body = data;
+  if (body is String) {
+    final String text = body.trim();
+    if (text.isEmpty) {
+      return null;
+    }
+    try {
+      body = jsonDecode(text);
+    } on FormatException {
+      return text.length > 180 ? '${text.substring(0, 180)}…' : text;
+    }
+  }
+  if (body is Map) {
+    final dynamic error = body['error'];
+    if (error is String && error.trim().isNotEmpty) {
+      return error.trim();
+    }
+    if (error is Map) {
+      final dynamic nested = error['message'] ?? error['detail'];
+      if (nested != null && nested.toString().trim().isNotEmpty) {
+        return nested.toString().trim();
+      }
+    }
+    final dynamic message = body['message'] ?? body['detail'];
+    if (message != null && message.toString().trim().isNotEmpty) {
+      return message.toString().trim();
+    }
+  }
+  return null;
 }
 
 /// Abstract engine contract. Implementations must be deterministic about the
@@ -175,12 +374,19 @@ abstract class FlashcardAiEngine {
 
   /// Generate up to [targetCards] drafts from [chunkText] beginning at
   /// [startPage] in the requested [style].
+  ///
+  /// [onStep] receives short, user-facing progress lines such as
+  /// `Pass 1 of 2 · Generating cards locally…`.
   Future<List<GeneratedCardDraft>> generateFromChunk(
     String chunkText,
     int startPage, {
     required int targetCards,
     required CardStyle style,
+    void Function(String message)? onStep,
   });
+
+  /// Requests cancellation of an in-flight generation. Safe to call when idle.
+  Future<void> cancel() async {}
 
   /// Light connectivity handshake. Returns `true` when the endpoint answers.
   Future<bool> testConnection();
@@ -193,6 +399,7 @@ class OpenAiCompatibleEngine implements FlashcardAiEngine {
     required this.preset,
     this.customBaseUrl,
     this.customModel,
+    this.modelOverride,
     String? apiKey,
     Dio? client,
     FlutterSecureStorage? storage,
@@ -202,12 +409,15 @@ class OpenAiCompatibleEngine implements FlashcardAiEngine {
     _baseUrl = base == null || base.isEmpty
         ? ''
         : base.replaceAll(RegExp(r'/+$'), '');
-    _model = (customModel ?? preset.defaultModel).trim();
+    _model = _resolveModel();
   }
 
   final AiProviderPreset preset;
   final String? customBaseUrl;
   final String? customModel;
+
+  /// A model chosen from the live catalog; takes priority over the default.
+  final String? modelOverride;
   final FlutterSecureStorage _storage;
   final Dio _dio;
 
@@ -226,12 +436,28 @@ class OpenAiCompatibleEngine implements FlashcardAiEngine {
     return key != null && key.isNotEmpty;
   }
 
+  @override
+  Future<void> cancel() async {
+    // HTTP requests complete quickly; there is no local model to unload.
+  }
+
   /// Configure the engine from a saved [AiSettings].
   Future<void> configure(AiSettings settings) async {
     _baseUrl = settings.customBaseUrl ?? preset.baseUrl ?? '';
     _baseUrl = _baseUrl.replaceAll(RegExp(r'/+$'), '');
-    _model = (settings.customModel ?? preset.defaultModel).trim();
+    _model =
+        (settings.selectedModelFor(preset) ??
+                modelOverride ??
+                settings.customModel ??
+                preset.defaultModel)
+            .trim();
     await _persist(settings);
+  }
+
+  String _resolveModel() {
+    final String candidate =
+        (modelOverride ?? customModel ?? preset.defaultModel).trim();
+    return candidate.isEmpty ? preset.defaultModel.trim() : candidate;
   }
 
   Future<void> _persist(AiSettings settings) async {
@@ -259,24 +485,41 @@ class OpenAiCompatibleEngine implements FlashcardAiEngine {
     int startPage, {
     required int targetCards,
     required CardStyle style,
+    void Function(String message)? onStep,
   }) async {
     final key = await _readKey();
     if (key == null || key.isEmpty) {
       throw StateError('No API key configured for $name.');
     }
 
+    onStep?.call('Contacting ${preset.label}…');
     final systemPrompt = _buildSystemPrompt(style, targetCards, startPage);
     final userPrompt = _buildUserPrompt(chunkText, style);
 
-    final response = await _postWithRetry(_chatUrl, <String, dynamic>{
-      'model': _model,
+    final Map<String, dynamic> request = <String, dynamic>{
       'messages': <Map<String, dynamic>>[
         <String, dynamic>{'role': 'system', 'content': systemPrompt},
         <String, dynamic>{'role': 'user', 'content': userPrompt},
       ],
       'temperature': 0.4,
-      'response_format': <String, dynamic>{'type': 'json_object'},
-    }, key);
+    };
+
+    Response response;
+    try {
+      response = await _chatWithModelFallback(key, <String, dynamic>{
+        ...request,
+        'response_format': <String, dynamic>{'type': 'json_object'},
+      });
+    } on AiRequestException catch (error) {
+      // Many free OpenRouter and Groq models reject json_object mode with a
+      // 400/422. The prompt already demands JSON, so retry without it once.
+      if (error.statusCode == 400 || error.statusCode == 422) {
+        onStep?.call('Retrying without JSON mode…');
+        response = await _chatWithModelFallback(key, request);
+      } else {
+        rethrow;
+      }
+    }
 
     final content = _extractContent(response);
     return _parseCards(content, startPage);
@@ -289,8 +532,7 @@ class OpenAiCompatibleEngine implements FlashcardAiEngine {
       if (key == null || key.isEmpty) {
         return false;
       }
-      await _postWithRetry(_chatUrl, <String, dynamic>{
-        'model': _model,
+      await _chatWithModelFallback(key, <String, dynamic>{
         'messages': <Map<String, dynamic>>[
           <String, dynamic>{
             'role': 'user',
@@ -298,8 +540,8 @@ class OpenAiCompatibleEngine implements FlashcardAiEngine {
           },
         ],
         'temperature': 0,
-        'max_tokens': 4,
-      }, key);
+        'max_tokens': 16,
+      });
       return true;
     } catch (_) {
       return false;
@@ -307,6 +549,47 @@ class OpenAiCompatibleEngine implements FlashcardAiEngine {
   }
 
   // ------------------------------------------------------------------ post
+
+  Future<Response> _chatWithModelFallback(
+    String apiKey,
+    Map<String, dynamic> request,
+  ) async {
+    final List<String> models = <String>[];
+    if (_model.isNotEmpty && !models.contains(_model)) {
+      models.add(_model);
+    }
+    for (final String fallback in preset.fallbackModels) {
+      if (fallback.isNotEmpty && !models.contains(fallback)) {
+        models.add(fallback);
+      }
+    }
+    if (models.isEmpty) {
+      throw const AiRequestException(
+        'No model is configured. Choose a model in Settings first.',
+      );
+    }
+
+    AiRequestException? last;
+    for (final String model in models) {
+      try {
+        return await _postWithRetry(_chatUrl, <String, dynamic>{
+          ...request,
+          'model': model,
+        }, apiKey);
+      } on AiRequestException catch (error) {
+        last = error;
+        // A 404 means this specific model is gone; try the preset fallback.
+        if (error.statusCode != 404) {
+          rethrow;
+        }
+      }
+    }
+    throw last ??
+        const AiRequestException(
+          'HTTP 404 Model not available',
+          statusCode: 404,
+        );
+  }
 
   Future<Response> _postWithRetry(
     String url,
@@ -328,34 +611,61 @@ class OpenAiCompatibleEngine implements FlashcardAiEngine {
     DioException? last;
     for (int attempt = 0; attempt <= maxRetries; attempt++) {
       try {
-        final Response response = await _dio.post(
+        return await _dio.post(
           url,
           data: jsonEncode(body),
           options: Options(
             headers: headers,
-            receiveTimeout: const Duration(seconds: 60),
+            receiveTimeout: const Duration(minutes: 2),
+            sendTimeout: const Duration(minutes: 2),
+            connectTimeout: const Duration(seconds: 30),
           ),
         );
-        if (response.statusCode == 429) {
-          throw DioException(
-            requestOptions: response.requestOptions,
-            response: response,
-            type: DioExceptionType.badResponse,
-            error: 'Rate limited (HTTP 429)',
-          );
-        }
-        return response;
       } on DioException catch (e) {
         last = e;
-        final bool retryable = e.response?.statusCode == 429;
+        final int? status = e.response?.statusCode;
+        final bool retryable =
+            status == 429 ||
+            status == 500 ||
+            status == 502 ||
+            status == 503 ||
+            status == 504 ||
+            e.type == DioExceptionType.connectionError ||
+            e.type == DioExceptionType.connectionTimeout;
         if (!retryable || attempt == maxRetries) {
-          rethrow;
+          throw _toRequestException(e);
         }
         final int delay = math.pow(2, attempt).toInt() * 1000;
         await Future.delayed(Duration(milliseconds: delay));
       }
     }
-    throw last!;
+    throw _toRequestException(last!);
+  }
+
+  AiRequestException _toRequestException(DioException error) {
+    if (error.type == DioExceptionType.receiveTimeout ||
+        error.type == DioExceptionType.sendTimeout) {
+      return const AiRequestException(
+        'The model took longer than 2 minutes to respond. Try a smaller '
+        'model or fewer cards.',
+      );
+    }
+    if (error.type == DioExceptionType.connectionTimeout) {
+      return const AiRequestException(
+        'Could not reach the provider within 30 seconds. Check your internet '
+        'connection and base URL.',
+      );
+    }
+    if (error.type == DioExceptionType.connectionError) {
+      return const AiRequestException(
+        'Network error — check your internet connection and base URL.',
+      );
+    }
+    final int? status = error.response?.statusCode;
+    return AiRequestException(
+      describeHttpError(status, data: error.response?.data),
+      statusCode: status,
+    );
   }
 
   // ------------------------------------------------------------ parsing
@@ -377,39 +687,51 @@ class OpenAiCompatibleEngine implements FlashcardAiEngine {
     if (content == null) {
       throw FormatException('AI message had no content.');
     }
+    if (content is List<dynamic>) {
+      final StringBuffer buffer = StringBuffer();
+      for (final dynamic part in content) {
+        if (part is Map) {
+          final dynamic text = part['text'];
+          if (text != null) {
+            buffer.write(text);
+          }
+        } else if (part is String) {
+          buffer.write(part);
+        }
+      }
+      final String joined = buffer.toString().trim();
+      if (joined.isEmpty) {
+        throw FormatException('AI message had no usable text.');
+      }
+      return joined;
+    }
     return content.toString();
   }
 
   List<GeneratedCardDraft> _parseCards(String content, int startPage) {
     final String cleaned = _stripThinkBlocks(content);
     final String jsonText = _extractJson(cleaned);
-    final dynamic decoded = jsonDecode(jsonText);
-    if (decoded is! Map<String, dynamic>) {
-      throw FormatException('AI payload was not a JSON object.');
-    }
-    final List<dynamic>? rawCards = decoded['cards'] as List<dynamic>?;
-    if (rawCards == null) {
-      throw FormatException('AI payload missing "cards" array.');
-    }
+    final List<dynamic> rawCards = decodeCardPayload(jsonText);
 
     final List<GeneratedCardDraft> drafts = <GeneratedCardDraft>[];
     for (final dynamic raw in rawCards) {
       if (raw is! Map<String, dynamic>) {
         continue;
       }
-      final String front = (raw['front'] as String? ?? '').trim();
-      final String back = (raw['back'] as String? ?? '').trim();
+      final String front = raw['front']?.toString().trim() ?? '';
+      final String back = raw['back']?.toString().trim() ?? '';
       if (front.isEmpty && back.isEmpty) {
         continue;
       }
+      final String tag = raw['tag']?.toString().trim() ?? '';
       drafts.add(
         GeneratedCardDraft(
           front: front,
           back: back,
-          tag: raw['tag'] != null && (raw['tag'] as String).trim().isNotEmpty
-              ? (raw['tag'] as String).trim()
-              : null,
-          sourcePage: (raw['source_page'] as num?)?.toInt() ?? startPage,
+          tag: tag.isEmpty ? null : tag,
+          sourcePage: raw['source_page'] is num
+              ? (raw['source_page'] as num).toInt()
+              : startPage,
         ),
       );
     }
@@ -419,22 +741,48 @@ class OpenAiCompatibleEngine implements FlashcardAiEngine {
     return drafts;
   }
 
-  /// Qwen3-style models wrap reasoning in `thinking` tags; strip them plus the
-  /// trailing `/no_think` echo before decoding.
+  /// Strips Qwen3-style reasoning blocks and any dangling tags.
+  ///
+  /// Handles `<think>`, `<thinking>`, attributes on the tag, unclosed blocks
+  /// (token-limited reasoning) and the trailing `/no_think` echo.
   static String _stripThinkBlocks(String text) {
-    return text.replaceAll(
-      RegExp(r'<thinking>.*?</thinking>', dotAll: true),
+    String cleaned = text;
+    cleaned = cleaned.replaceAll(
+      RegExp(r'<think\b[^>]*>[\s\S]*?</think\s*>', caseSensitive: false),
       '',
     );
+    cleaned = cleaned.replaceAll(
+      RegExp(r'<thinking\b[^>]*>[\s\S]*?</thinking\s*>', caseSensitive: false),
+      '',
+    );
+    // Unclosed reasoning blocks swallow the tail; drop them entirely.
+    cleaned = cleaned.replaceAll(
+      RegExp(r'<think\b[^>]*>[\s\S]*$', caseSensitive: false),
+      '',
+    );
+    cleaned = cleaned.replaceAll(
+      RegExp(r'<thinking\b[^>]*>[\s\S]*$', caseSensitive: false),
+      '',
+    );
+    cleaned = cleaned.replaceAll(
+      RegExp(r'</?think(?:ing)?\s*>', caseSensitive: false),
+      '',
+    );
+    return cleaned.trim();
   }
 
-  /// Pulls the first `{-codeBlock-}` JSON fence, falling back to the whole
-  /// string if the model returned raw JSON.
+  /// Pulls the first JSON code fence, falling back to the whole string.
   static String _extractJson(String text) {
-    final RegExp fence = RegExp(r'```(?:json)?\s*\n(.*?)\n```', dotAll: true);
+    final RegExp fence = RegExp(
+      r'```(?:json)?\s*([\s\S]*?)```',
+      caseSensitive: false,
+    );
     final Match? match = fence.firstMatch(text);
     if (match != null && match.groupCount >= 1) {
-      return match.group(1)!;
+      final String inner = match.group(1)!.trim();
+      if (inner.isNotEmpty) {
+        return inner;
+      }
     }
     return text;
   }
@@ -475,12 +823,14 @@ Rules:
   String _buildUserPrompt(String chunkText, CardStyle style) {
     final String clozeHint =
         style == CardStyle.cloze || style == CardStyle.mixed
-        ? '\nFor cloze cards, mark answers like: The {{capital of France}} is Paris.'
+        ? '\nFor cloze cards, wrap the exact key term from the source text in '
+              '{{double braces}}.'
         : '';
-    return '''Text chunk:
+    return '''SOURCE TEXT:
 ---
 $chunkText
----$clozeHint
+---
+$clozeHint
 Generate the flashcards now.''';
   }
 }
@@ -491,6 +841,7 @@ class AiEngineFactory {
     required AiProviderPreset preset,
     String? customBaseUrl,
     String? customModel,
+    String? selectedModelId,
     String? apiKey,
     LocalModelInfo? localModel,
   }) {
@@ -503,6 +854,7 @@ class AiEngineFactory {
       preset: preset,
       customBaseUrl: customBaseUrl,
       customModel: customModel,
+      modelOverride: selectedModelId,
       apiKey: apiKey,
     );
   }

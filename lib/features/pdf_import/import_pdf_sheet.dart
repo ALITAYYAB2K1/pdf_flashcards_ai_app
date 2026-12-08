@@ -6,10 +6,13 @@
 /// generation is routed through `ai_provider` once a key is configured.
 library;
 
+import 'dart:async';
+
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../core/theme/app_theme.dart';
+import '../../core/utils/device_memory_service.dart';
 import '../../core/utils/screen_keep_awake.dart';
 import '../../core/widgets/folio_ui.dart';
 import '../ai_generator/ai_provider.dart';
@@ -39,6 +42,8 @@ class _ImportPdfSheetState extends ConsumerState<ImportPdfSheet> {
   CardStyle _style = CardStyle.mixed;
 
   bool _generating = false;
+  bool _cancelRequested = false;
+  FlashcardAiEngine? _activeEngine;
   double _progress = 0;
   String _status = 'Ready to extract';
   String? _error;
@@ -62,7 +67,14 @@ class _ImportPdfSheetState extends ConsumerState<ImportPdfSheet> {
           ),
           child: SingleChildScrollView(
             physics: const AlwaysScrollableScrollPhysics(),
-            padding: const EdgeInsets.fromLTRB(20, 4, 20, 24),
+            // Keep the grab handle and title clear of the Android status bar
+            // when the sheet is presented near full height.
+            padding: EdgeInsets.fromLTRB(
+              20,
+              MediaQuery.paddingOf(context).top + 12,
+              20,
+              24,
+            ),
             child: Column(
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -78,6 +90,7 @@ class _ImportPdfSheetState extends ConsumerState<ImportPdfSheet> {
                   file: _file,
                   result: _result,
                   onChangeFile: _pickFile,
+                  onShowMemory: _showMemoryDialog,
                 ),
                 const SizedBox(height: 12),
                 // Page range
@@ -130,6 +143,7 @@ class _ImportPdfSheetState extends ConsumerState<ImportPdfSheet> {
                   generating: _generating,
                   progress: _progress,
                   status: _status,
+                  onCancel: _generating ? _cancelGeneration : null,
                 ),
                 const SizedBox(height: 12),
                 // Error / hint
@@ -199,8 +213,20 @@ class _ImportPdfSheetState extends ConsumerState<ImportPdfSheet> {
       if (!mounted) {
         return;
       }
+      final String extractedText = result.pages
+          .map((PdfPageText page) => page.text)
+          .join(' ')
+          .trim();
       setState(() {
         _result = result;
+        if (extractedText.length < 40) {
+          _hint = null;
+          _error =
+              'No selectable text found on these pages (this PDF may be a '
+              'scanned image). Please select text-based pages.';
+          _status = 'No selectable text found.';
+          return;
+        }
         if (result.isLikelyScanned) {
           _hint =
               'This looks like a scanned PDF. Text extraction may be '
@@ -239,6 +265,7 @@ class _ImportPdfSheetState extends ConsumerState<ImportPdfSheet> {
       preset: settings.preset,
       customBaseUrl: settings.customBaseUrl,
       customModel: settings.customModel,
+      selectedModelId: settings.selectedModelFor(settings.preset),
       apiKey: settings.apiKey,
       localModel: localModel,
     );
@@ -258,10 +285,54 @@ class _ImportPdfSheetState extends ConsumerState<ImportPdfSheet> {
       return;
     }
 
+    final int total = _result!.totalPages;
+    final int startPage = ((_rangeStart / 100) * total).round() + 1;
+    final int endPage = ((_rangeEnd / 100) * total).round();
+    final List<PdfPageText> selectedPages = _result!.pages
+        .where(
+          (PdfPageText page) =>
+              page.pageNumber >= startPage && page.pageNumber <= endPage,
+        )
+        .toList(growable: false);
+
+    final String selectedText = selectedPages
+        .map((PdfPageText page) => page.text)
+        .join(' ')
+        .trim();
+    if (selectedText.length < 40) {
+      setState(() {
+        _error =
+            'No selectable text found on these pages (this PDF may be a '
+            'scanned image). Please select text-based pages.';
+        _status = 'No selectable text found.';
+      });
+      return;
+    }
+
+    final List<PdfChunk> chunks = _extractor.chunkPages(selectedPages);
+    if (chunks.isEmpty) {
+      setState(() {
+        _error = 'No selectable text was found in the selected page range.';
+        _status = 'Nothing to generate.';
+      });
+      return;
+    }
+
+    // Determine target cards from density.
+    final int targetCards = switch (_density) {
+      CardDensity.concise => 12,
+      CardDensity.exam => 40,
+      CardDensity.standard => 24,
+    };
+
     setState(() {
       _generating = true;
+      _cancelRequested = false;
+      _activeEngine = engine;
       _progress = 0;
-      _status = 'Pre-parsing document…';
+      _status = settings.preset == AiProviderPreset.onDevice
+          ? 'Loading the local model…'
+          : 'Contacting ${settings.preset.label}…';
       _error = null;
     });
 
@@ -269,53 +340,26 @@ class _ImportPdfSheetState extends ConsumerState<ImportPdfSheet> {
     // the screen (and throttling the CPU/GPU) mid-generation.
     await ScreenKeepAwake.enable();
 
+    final List<GeneratedCardDraft> allDrafts = <GeneratedCardDraft>[];
+    final Duration chunkTimeout = settings.preset == AiProviderPreset.onDevice
+        ? const Duration(minutes: 10)
+        : const Duration(minutes: 2);
+    final int perChunkCards = (targetCards / chunks.length)
+        .ceil()
+        .clamp(1, targetCards)
+        .toInt();
+
     try {
-      final int total = _result!.totalPages;
-      final int startPage = ((_rangeStart / 100) * total).round() + 1;
-      final int endPage = ((_rangeEnd / 100) * total).round();
-
-      final List<PdfPageText> selectedPages = _result!.pages
-          .where(
-            (PdfPageText page) =>
-                page.pageNumber >= startPage && page.pageNumber <= endPage,
-          )
-          .toList(growable: false);
-      final List<PdfChunk> chunks = _extractor.chunkPages(selectedPages);
-      if (chunks.isEmpty) {
-        setState(() {
-          _generating = false;
-          _error = 'No selectable text was found in the selected page range.';
-          _status = 'Nothing to generate.';
-        });
-        return;
-      }
-
-      // Determine target cards from density.
-      int targetCards;
-      switch (_density) {
-        case CardDensity.concise:
-          targetCards = 12;
-        case CardDensity.exam:
-          targetCards = 40;
-        case CardDensity.standard:
-          targetCards = 24;
-      }
-
-      final List<GeneratedCardDraft> allDrafts = <GeneratedCardDraft>[];
-      final Duration chunkTimeout = settings.preset == AiProviderPreset.onDevice
-          ? const Duration(minutes: 10)
-          : const Duration(seconds: 30);
-      final int perChunkCards = (targetCards / chunks.length)
-          .ceil()
-          .clamp(1, targetCards)
-          .toInt();
       for (int index = 0; index < chunks.length; index++) {
         if (!mounted) {
           return;
         }
+        if (_cancelRequested) {
+          throw const GenerationCancelled();
+        }
         setState(() {
           _progress = (index / chunks.length).clamp(0.0, 1.0);
-          _status = 'Analyzing chunk ${index + 1} of ${chunks.length}…';
+          _status = 'Chunk ${index + 1} of ${chunks.length} · preparing…';
         });
         final PdfChunk chunk = chunks[index];
         final List<GeneratedCardDraft> drafts = await engine
@@ -324,6 +368,16 @@ class _ImportPdfSheetState extends ConsumerState<ImportPdfSheet> {
               chunk.startPage,
               targetCards: perChunkCards,
               style: _style,
+              onStep: (String message) {
+                if (!mounted || _cancelRequested) {
+                  return;
+                }
+                setState(() {
+                  _status = chunks.length > 1
+                      ? 'Chunk ${index + 1} of ${chunks.length} · $message'
+                      : message;
+                });
+              },
             )
             .timeout(chunkTimeout);
         allDrafts.addAll(drafts);
@@ -355,18 +409,83 @@ class _ImportPdfSheetState extends ConsumerState<ImportPdfSheet> {
           ),
         ),
       );
-    } catch (error) {
+    } on GenerationCancelled {
       if (!mounted) {
         return;
       }
       setState(() {
         _generating = false;
-        _error = 'Generation failed: $error';
-        _status = 'Generation failed.';
+        _cancelRequested = false;
+        _error = null;
+        _status = 'Generation cancelled. Model unloaded.';
+      });
+    } on TimeoutException {
+      final bool wasCancelled = _cancelRequested;
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _generating = false;
+        _cancelRequested = false;
+        _error = wasCancelled
+            ? null
+            : 'The AI provider took too long to respond (2 minutes). '
+                  'Try a faster model or fewer cards.';
+        _status = wasCancelled
+            ? 'Generation cancelled. Model unloaded.'
+            : 'Generation timed out.';
+      });
+    } catch (error) {
+      final bool wasCancelled = _cancelRequested;
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _generating = false;
+        _cancelRequested = false;
+        _error = wasCancelled ? null : 'Generation failed: $error';
+        _status = wasCancelled
+            ? 'Generation cancelled. Model unloaded.'
+            : 'Generation failed.';
       });
     } finally {
+      _activeEngine = null;
       await ScreenKeepAwake.disable();
     }
+  }
+
+  void _cancelGeneration() {
+    if (!_generating || _cancelRequested) {
+      return;
+    }
+    setState(() {
+      _cancelRequested = true;
+      _status = 'Cancelling and unloading the model…';
+    });
+    final FlashcardAiEngine? engine = _activeEngine;
+    if (engine != null) {
+      engine.cancel();
+    }
+  }
+
+  Future<void> _showMemoryDialog() async {
+    final AiSettings settings = ref.read(aiSettingsProvider);
+    final LocalModelInfo localModel = ref.read(selectedLocalModelProvider);
+    await showDialog<void>(
+      context: context,
+      barrierColor: context.colors.inkPrimary.withValues(alpha: 0.32),
+      builder: (BuildContext _) =>
+          _MemoryDialog(preset: settings.preset, localModel: localModel),
+    );
+  }
+
+  @override
+  void dispose() {
+    final FlashcardAiEngine? engine = _activeEngine;
+    _activeEngine = null;
+    // Never leave a GGUF resident if the sheet closes mid-generation.
+    engine?.cancel();
+    super.dispose();
   }
 
   String _titleFromFilename(String filename) {
@@ -467,6 +586,7 @@ class _FileCard extends StatelessWidget {
     required this.file,
     required this.result,
     required this.onChangeFile,
+    required this.onShowMemory,
   });
 
   final AppColors colors;
@@ -474,6 +594,7 @@ class _FileCard extends StatelessWidget {
   final PdfFileInfo? file;
   final PdfExtractionResult? result;
   final VoidCallback onChangeFile;
+  final VoidCallback onShowMemory;
 
   @override
   Widget build(BuildContext context) {
@@ -522,9 +643,33 @@ class _FileCard extends StatelessWidget {
           ),
           TextButton(
             onPressed: onChangeFile,
+            style: TextButton.styleFrom(
+              padding: const EdgeInsets.symmetric(horizontal: 6),
+              visualDensity: VisualDensity.compact,
+            ),
             child: Text(
               'Change File',
               style: text.labelMedium?.copyWith(color: colors.accentPrimary),
+            ),
+          ),
+          TextButton(
+            onPressed: onShowMemory,
+            style: TextButton.styleFrom(
+              padding: const EdgeInsets.symmetric(horizontal: 6),
+              visualDensity: VisualDensity.compact,
+            ),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: <Widget>[
+                Icon(Icons.memory, size: 15, color: colors.accentPrimary),
+                const SizedBox(width: 3),
+                Text(
+                  'RAM',
+                  style: text.labelMedium?.copyWith(
+                    color: colors.accentPrimary,
+                  ),
+                ),
+              ],
             ),
           ),
         ],
@@ -796,6 +941,7 @@ class _StatusCard extends StatelessWidget {
     required this.generating,
     required this.progress,
     required this.status,
+    this.onCancel,
   });
 
   final AppColors colors;
@@ -803,6 +949,7 @@ class _StatusCard extends StatelessWidget {
   final bool generating;
   final double progress;
   final String status;
+  final VoidCallback? onCancel;
 
   @override
   Widget build(BuildContext context) {
@@ -835,7 +982,7 @@ class _StatusCard extends StatelessWidget {
               const SizedBox(width: 8),
               Expanded(
                 child: Text(
-                  generating ? 'Pre-parsing Document' : 'Extraction Complete',
+                  generating ? 'Generating Flashcards' : 'Extraction Complete',
                   style: text.labelMedium?.copyWith(
                     color: colors.accentPrimary,
                     fontWeight: FontWeight.w600,
@@ -861,6 +1008,33 @@ class _StatusCard extends StatelessWidget {
             maxLines: 2,
             overflow: TextOverflow.ellipsis,
           ),
+          if (generating && onCancel != null) ...<Widget>[
+            const SizedBox(height: 4),
+            Align(
+              alignment: Alignment.centerRight,
+              child: TextButton(
+                onPressed: onCancel,
+                style: TextButton.styleFrom(
+                  foregroundColor: colors.accentDeep,
+                  padding: const EdgeInsets.symmetric(horizontal: 8),
+                  visualDensity: VisualDensity.compact,
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: <Widget>[
+                    Icon(Icons.close, size: 14, color: colors.accentDeep),
+                    const SizedBox(width: 4),
+                    Text(
+                      'Cancel',
+                      style: text.labelMedium?.copyWith(
+                        color: colors.accentDeep,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ],
           const SizedBox(height: 8),
           ClipRRect(
             borderRadius: BorderRadius.circular(6),
@@ -1070,6 +1244,269 @@ class _SettingsLink extends StatelessWidget {
           ],
         ),
       ),
+    );
+  }
+}
+
+/// Live RAM pop-up shown from the compact `RAM` button in [_FileCard].
+///
+/// Polls the native `folio/memory_info` channel once per second while open so
+/// the user can see whether the selected on-device model fits in free memory.
+class _MemoryDialog extends StatefulWidget {
+  const _MemoryDialog({required this.preset, required this.localModel});
+
+  final AiProviderPreset preset;
+  final LocalModelInfo localModel;
+
+  @override
+  State<_MemoryDialog> createState() => _MemoryDialogState();
+}
+
+class _MemoryDialogState extends State<_MemoryDialog> {
+  static const DeviceMemoryService _service = DeviceMemoryService();
+
+  DeviceMemoryStats? _stats;
+  bool _loading = true;
+  bool _refreshing = false;
+  Timer? _timer;
+
+  @override
+  void initState() {
+    super.initState();
+    _refresh();
+    _timer = Timer.periodic(
+      const Duration(seconds: 1),
+      (Timer _) => _refresh(),
+    );
+  }
+
+  @override
+  void dispose() {
+    _timer?.cancel();
+    super.dispose();
+  }
+
+  Future<void> _refresh() async {
+    if (_refreshing) {
+      return;
+    }
+    _refreshing = true;
+    final DeviceMemoryStats? stats = await _service.read();
+    _refreshing = false;
+    if (!mounted) {
+      return;
+    }
+    setState(() {
+      _stats = stats;
+      _loading = false;
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final AppColors colors = context.colors;
+    final TextTheme text = Theme.of(context).textTheme;
+    final bool onDevice = widget.preset == AiProviderPreset.onDevice;
+    final String engineName = onDevice
+        ? '${widget.localModel.displayName} (On-Device)'
+        : widget.preset.label;
+    final String footprint = onDevice
+        ? EngineMemoryFootprint.forLocalModel(widget.localModel.displayName)
+        : EngineMemoryFootprint.cloud;
+    final DeviceMemoryStats? stats = _stats;
+    final bool lowOnMemory =
+        stats != null &&
+        (onDevice
+            ? stats.availRamBytes < DeviceMemoryService.lowFreeRamThresholdBytes
+            : stats.lowMemory);
+
+    return AlertDialog(
+      backgroundColor: colors.bgPrimary,
+      surfaceTintColor: Colors.transparent,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(20),
+        side: BorderSide(color: colors.borderHairline),
+      ),
+      titlePadding: const EdgeInsets.fromLTRB(20, 18, 20, 0),
+      contentPadding: const EdgeInsets.fromLTRB(20, 14, 20, 4),
+      actionsPadding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
+      title: Row(
+        children: <Widget>[
+          Container(
+            width: 34,
+            height: 34,
+            decoration: BoxDecoration(
+              color: colors.accentTint,
+              borderRadius: BorderRadius.circular(9),
+            ),
+            child: Icon(Icons.memory, size: 19, color: colors.accentOnTint),
+          ),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: <Widget>[
+                Text(
+                  'Memory Usage',
+                  style: text.titleMedium?.copyWith(
+                    color: colors.inkPrimary,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+                Text(
+                  'Live · updates every second',
+                  style: text.labelSmall?.copyWith(color: colors.inkSecondary),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+      content: SizedBox(
+        width: 340,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: <Widget>[
+            if (_loading && stats == null)
+              Text(
+                'Reading memory…',
+                style: text.bodySmall?.copyWith(color: colors.inkSecondary),
+              )
+            else if (stats == null)
+              Text(
+                'Memory statistics are unavailable on this device.',
+                style: text.bodySmall?.copyWith(color: colors.inkSecondary),
+              )
+            else ...<Widget>[
+              _MemoryStatRow(
+                colors: colors,
+                text: text,
+                label: 'App RSS',
+                value: MemoryFormat.megabytes(stats.appRssBytes),
+              ),
+              const SizedBox(height: 6),
+              _MemoryStatRow(
+                colors: colors,
+                text: text,
+                label: 'Free RAM',
+                value: MemoryFormat.auto(stats.availRamBytes),
+              ),
+              const SizedBox(height: 6),
+              _MemoryStatRow(
+                colors: colors,
+                text: text,
+                label: 'Total RAM',
+                value: MemoryFormat.gigabytes(stats.totalRamBytes, decimals: 1),
+              ),
+              const SizedBox(height: 12),
+              const HairlineDivider(),
+              const SizedBox(height: 12),
+              _MemoryStatRow(
+                colors: colors,
+                text: text,
+                label: 'Selected engine',
+                value: engineName,
+                valueAlignEnd: false,
+              ),
+              const SizedBox(height: 6),
+              _MemoryStatRow(
+                colors: colors,
+                text: text,
+                label: 'Estimated peak RAM',
+                value: footprint,
+              ),
+              const SizedBox(height: 12),
+              Align(
+                alignment: Alignment.centerLeft,
+                child: PillTag(
+                  label: lowOnMemory
+                      ? 'Low free RAM — close background apps'
+                      : 'Safe for 6 GB RAM',
+                  tone: lowOnMemory ? PillTone.neutral : PillTone.tint,
+                  icon: lowOnMemory
+                      ? Icons.warning_amber_rounded
+                      : Icons.check_circle,
+                ),
+              ),
+            ],
+          ],
+        ),
+      ),
+      actions: <Widget>[
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          style: TextButton.styleFrom(
+            foregroundColor: colors.accentPrimary,
+            padding: const EdgeInsets.symmetric(horizontal: 12),
+          ),
+          child: Text(
+            'Close',
+            style: text.labelLarge?.copyWith(
+              color: colors.accentPrimary,
+              fontWeight: FontWeight.w600,
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+class _MemoryStatRow extends StatelessWidget {
+  const _MemoryStatRow({
+    required this.colors,
+    required this.text,
+    required this.label,
+    required this.value,
+    this.valueAlignEnd = true,
+  });
+
+  final AppColors colors;
+  final TextTheme text;
+  final String label;
+  final String value;
+  final bool valueAlignEnd;
+
+  @override
+  Widget build(BuildContext context) {
+    final Widget valueWidget = Text(
+      value,
+      textAlign: valueAlignEnd ? TextAlign.end : TextAlign.start,
+      style: text.bodySmall?.copyWith(
+        color: colors.inkPrimary,
+        fontWeight: FontWeight.w600,
+        fontFamily: valueAlignEnd ? 'monospace' : null,
+      ),
+    );
+
+    if (!valueAlignEnd) {
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisSize: MainAxisSize.min,
+        children: <Widget>[
+          Text(
+            label,
+            style: text.labelSmall?.copyWith(color: colors.inkSecondary),
+          ),
+          const SizedBox(height: 2),
+          valueWidget,
+        ],
+      );
+    }
+
+    return Row(
+      children: <Widget>[
+        Expanded(
+          child: Text(
+            label,
+            style: text.bodySmall?.copyWith(color: colors.inkSecondary),
+          ),
+        ),
+        const SizedBox(width: 10),
+        Flexible(child: valueWidget),
+      ],
     );
   }
 }

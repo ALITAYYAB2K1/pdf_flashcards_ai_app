@@ -19,6 +19,7 @@ import '../../core/utils/screen_keep_awake.dart';
 import '../../core/widgets/folio_ui.dart';
 import '../ai_generator/ai_provider.dart';
 import '../ai_generator/local_model_manager.dart';
+import '../ai_generator/remote_model_catalog.dart';
 import '../library/library_controller.dart';
 import 'settings_provider.dart';
 
@@ -1261,7 +1262,7 @@ int _toPermille(double fraction) =>
 
 // ------------------------------------------------------------------ api key
 
-class _ApiKeyBox extends ConsumerWidget {
+class _ApiKeyBox extends ConsumerStatefulWidget {
   const _ApiKeyBox({
     required this.colors,
     required this.settings,
@@ -1273,7 +1274,42 @@ class _ApiKeyBox extends ConsumerWidget {
   final ValueChanged<String> onKeyChanged;
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  ConsumerState<_ApiKeyBox> createState() => _ApiKeyBoxState();
+}
+
+class _ApiKeyBoxState extends ConsumerState<_ApiKeyBox> {
+  late final TextEditingController _controller;
+
+  @override
+  void initState() {
+    super.initState();
+    _controller = TextEditingController(text: widget.settings.apiKey);
+  }
+
+  @override
+  void didUpdateWidget(covariant _ApiKeyBox oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    final String saved = widget.settings.apiKey;
+    if (saved != oldWidget.settings.apiKey && saved != _controller.text) {
+      // Restored from secure storage or changed elsewhere; keep the caret at
+      // the end instead of letting the field rewind on every rebuild.
+      _controller.value = TextEditingValue(
+        text: saved,
+        selection: TextSelection.collapsed(offset: saved.length),
+      );
+    }
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final AppColors colors = widget.colors;
+    final AiSettings settings = widget.settings;
     final TextTheme text = Theme.of(context).textTheme;
     final bool obscured = ref.watch(_obscureKeyProvider);
 
@@ -1353,87 +1389,802 @@ class _ApiKeyBox extends ConsumerWidget {
           ],
         ),
         const SizedBox(height: 8),
-        Row(
-          children: <Widget>[
-            ElevatedButton(
-              onPressed: () async {
-                final bool ok = await AiEngineFactory.forPreset(
-                  preset: settings.preset,
-                  customBaseUrl: settings.customBaseUrl,
-                  customModel: settings.customModel,
-                  apiKey: settings.apiKey,
-                ).testConnection();
-                if (!context.mounted) {
-                  return;
-                }
-                ScaffoldMessenger.of(context)
-                  ..hideCurrentSnackBar()
-                  ..showSnackBar(
-                    SnackBar(
-                      content: Text(
-                        ok
-                            ? 'Handshake OK — ${settings.preset.label} is reachable.'
-                            : 'Handshake failed — check your key and base URL.',
-                      ),
-                      backgroundColor: ok
-                          ? colors.accentPrimary
-                          : colors.surfaceElevated,
-                    ),
-                  );
-              },
-              style: ElevatedButton.styleFrom(
-                backgroundColor: colors.accentPrimary,
-                foregroundColor: colors.onAccent,
-                elevation: 0,
-                minimumSize: const Size(0, 36),
-                shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(8),
-                ),
-              ),
-              child: const Row(
-                mainAxisSize: MainAxisSize.min,
-                children: <Widget>[
-                  Icon(Icons.speed, size: 16),
-                  SizedBox(width: 6),
-                  Text('Test Handshake'),
-                ],
+        Align(
+          alignment: Alignment.centerLeft,
+          child: TextButton(
+            onPressed: () {
+              final Uri url = Uri.parse(
+                settings.preset == AiProviderPreset.gemini
+                    ? 'https://aistudio.google.com/'
+                    : 'https://platform.openai.com/api-keys',
+              );
+              ScaffoldMessenger.of(context)
+                ..hideCurrentSnackBar()
+                ..showSnackBar(
+                  SnackBar(
+                    content: Text('Get a free key at ${url.toString()}'),
+                    backgroundColor: colors.surfaceElevated,
+                  ),
+                );
+            },
+            child: Text(
+              'Get free API key',
+              style: text.labelSmall?.copyWith(
+                color: colors.accentPrimary,
+                fontWeight: FontWeight.w600,
+                decoration: TextDecoration.underline,
               ),
             ),
-            const SizedBox(width: 10),
-            TextButton(
-              onPressed: () {
-                final Uri url = Uri.parse(
-                  settings.preset == AiProviderPreset.gemini
-                      ? 'https://aistudio.google.com/'
-                      : 'https://platform.openai.com/api-keys',
-                );
-                // share_plus can't launch URLs; use a message instead.
-                ScaffoldMessenger.of(context)
-                  ..hideCurrentSnackBar()
-                  ..showSnackBar(
-                    SnackBar(
-                      content: Text('Get a free key at ${url.toString()}'),
-                      action: SnackBarAction(
-                        label: 'Copy',
-                        onPressed: () async {
-                          // No clipboard dep in pubspec; just inform.
-                        },
+          ),
+        ),
+        const SizedBox(height: 6),
+        _ModelCatalogPanel(colors: colors, settings: settings),
+      ],
+    );
+  }
+}
+
+// ------------------------------------------------------- model catalog panel
+
+class _ModelCatalogPanel extends ConsumerStatefulWidget {
+  const _ModelCatalogPanel({required this.colors, required this.settings});
+
+  final AppColors colors;
+  final AiSettings settings;
+
+  @override
+  ConsumerState<_ModelCatalogPanel> createState() => _ModelCatalogPanelState();
+}
+
+class _ModelCatalogPanelState extends ConsumerState<_ModelCatalogPanel> {
+  List<RemoteModelInfo> _models = const <RemoteModelInfo>[];
+  bool _fetching = false;
+  String? _error;
+  Timer? _debounce;
+  int _requestId = 0;
+
+  AiSettings get _settings => widget.settings;
+
+  @override
+  void initState() {
+    super.initState();
+    if (_canFetch) {
+      _scheduleFetch();
+    }
+  }
+
+  @override
+  void didUpdateWidget(covariant _ModelCatalogPanel oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    final bool presetChanged =
+        oldWidget.settings.preset != widget.settings.preset;
+    final bool keyChanged = oldWidget.settings.apiKey != widget.settings.apiKey;
+    final bool baseChanged =
+        oldWidget.settings.customBaseUrl != widget.settings.customBaseUrl;
+    if (presetChanged || baseChanged) {
+      _models = const <RemoteModelInfo>[];
+      _error = null;
+    }
+    if ((presetChanged || keyChanged || baseChanged) && _canFetch) {
+      _scheduleFetch();
+    }
+  }
+
+  @override
+  void dispose() {
+    _debounce?.cancel();
+    super.dispose();
+  }
+
+  bool get _canFetch {
+    if (!_settings.preset.isHttp) {
+      return false;
+    }
+    if (_settings.preset == AiProviderPreset.custom) {
+      return (_settings.customBaseUrl ?? '').trim().isNotEmpty;
+    }
+    if (_settings.preset == AiProviderPreset.openrouter) {
+      return true;
+    }
+    return _settings.apiKey.trim().length >= 8;
+  }
+
+  String get _activeModel {
+    final String selected = _settings.selectedModelFor(_settings.preset) ?? '';
+    if (selected.isNotEmpty) {
+      return selected;
+    }
+    if (_settings.preset == AiProviderPreset.custom) {
+      return (_settings.customModel ?? '').trim();
+    }
+    return _settings.preset.defaultModel;
+  }
+
+  void _scheduleFetch() {
+    _debounce?.cancel();
+    _debounce = Timer(const Duration(milliseconds: 700), () {
+      if (mounted) {
+        _fetchModels();
+      }
+    });
+  }
+
+  RemoteModelCatalogService _catalog() {
+    return RemoteModelCatalogService(
+      preset: _settings.preset,
+      customBaseUrl: _settings.customBaseUrl,
+      apiKey: _settings.apiKey,
+    );
+  }
+
+  Future<void> _fetchModels() async {
+    if (!_canFetch || _fetching) {
+      return;
+    }
+    final int requestId = ++_requestId;
+    setState(() {
+      _fetching = true;
+      _error = null;
+    });
+    try {
+      final List<RemoteModelInfo> models = await _catalog().fetchModels();
+      if (!mounted || requestId != _requestId) {
+        return;
+      }
+      setState(() {
+        _models = models;
+        _fetching = false;
+      });
+    } catch (error) {
+      if (!mounted || requestId != _requestId) {
+        return;
+      }
+      setState(() {
+        _fetching = false;
+        _error = error.toString();
+      });
+    }
+  }
+
+  Future<void> _testAndFetch() async {
+    if (_fetching) {
+      return;
+    }
+    setState(() {
+      _fetching = true;
+      _error = null;
+    });
+    final bool ok = await AiEngineFactory.forPreset(
+      preset: _settings.preset,
+      customBaseUrl: _settings.customBaseUrl,
+      customModel: _settings.customModel,
+      selectedModelId: _settings.selectedModelFor(_settings.preset),
+      apiKey: _settings.apiKey,
+    ).testConnection();
+    if (!mounted) {
+      return;
+    }
+    if (!ok) {
+      setState(() {
+        _fetching = false;
+        _error = 'Handshake failed — check your key and base URL.';
+      });
+      _showSnack('Handshake failed — check your key and base URL.');
+      return;
+    }
+    try {
+      final List<RemoteModelInfo> models = await _catalog().fetchModels();
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _fetching = false;
+        _models = models;
+        _error = models.isEmpty
+            ? 'Connected, but no models were returned.'
+            : null;
+      });
+      _showSnack(
+        models.isEmpty
+            ? 'Connected, but no models were returned.'
+            : 'Connected — ${models.length} models available.',
+      );
+    } catch (error) {
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _fetching = false;
+        _error = error.toString();
+      });
+      _showSnack(error.toString());
+    }
+  }
+
+  Future<void> _openPicker() async {
+    if (_models.isEmpty && _canFetch) {
+      await _fetchModels();
+    }
+    if (!mounted) {
+      return;
+    }
+    if (_models.isEmpty) {
+      _showSnack(
+        _error ?? 'No models loaded yet. Tap Test Connection & Fetch Models.',
+      );
+      return;
+    }
+    final RemoteModelInfo? chosen = await showModalBottomSheet<RemoteModelInfo>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: Colors.transparent,
+      builder: (BuildContext context) {
+        return _ModelPickerSheet(
+          models: _models,
+          selectedId: _activeModel,
+          initialFreeOnly: _settings.preset == AiProviderPreset.openrouter,
+        );
+      },
+    );
+    if (chosen == null || !mounted) {
+      return;
+    }
+    await ref
+        .read(aiSettingsProvider.notifier)
+        .setSelectedModel(_settings.preset, chosen.id);
+    if (!mounted) {
+      return;
+    }
+    _showSnack('Selected ${chosen.name}.');
+  }
+
+  void _showSnack(String message) {
+    if (!mounted) {
+      return;
+    }
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(
+        SnackBar(
+          content: Text(message),
+          backgroundColor: context.colors.surfaceElevated,
+        ),
+      );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final AppColors colors = widget.colors;
+    final TextTheme text = Theme.of(context).textTheme;
+    final int available = _models.length;
+    final String buttonLabel = _fetching
+        ? 'Fetching models…'
+        : available > 0
+        ? 'Choose Model ($available available)'
+        : 'Choose Model';
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: <Widget>[
+        SizedBox(
+          width: double.infinity,
+          child: ElevatedButton(
+            onPressed: _fetching ? null : _testAndFetch,
+            style: ElevatedButton.styleFrom(
+              backgroundColor: colors.accentPrimary,
+              foregroundColor: colors.onAccent,
+              disabledBackgroundColor: colors.surfaceElevated,
+              disabledForegroundColor: colors.inkSecondary,
+              elevation: 0,
+              minimumSize: const Size(0, 36),
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(8),
+              ),
+            ),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: <Widget>[
+                Icon(_fetching ? Icons.hourglass_top : Icons.sync, size: 16),
+                const SizedBox(width: 6),
+                Flexible(
+                  child: Text(
+                    _fetching ? 'Fetching…' : 'Test Connection & Fetch Models',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+        const SizedBox(height: 8),
+        Container(
+          padding: const EdgeInsets.all(12),
+          decoration: BoxDecoration(
+            color: colors.surfaceElevated,
+            borderRadius: BorderRadius.circular(10),
+            border: Border.all(color: colors.borderHairline),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: <Widget>[
+              Row(
+                children: <Widget>[
+                  Icon(Icons.memory, size: 16, color: colors.accentPrimary),
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: Text(
+                      'Model Selector',
+                      style: text.labelMedium?.copyWith(
+                        color: colors.inkPrimary,
+                        fontWeight: FontWeight.w600,
                       ),
                     ),
-                  );
-              },
-              child: Text(
-                'Get free API key',
-                style: text.labelSmall?.copyWith(
-                  color: colors.accentPrimary,
-                  fontWeight: FontWeight.w600,
-                  decoration: TextDecoration.underline,
+                  ),
+                  if (available > 0)
+                    PillTag(
+                      label: '$available',
+                      tone: PillTone.tint,
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 8,
+                        vertical: 2,
+                      ),
+                      style: text.labelSmall,
+                    ),
+                ],
+              ),
+              const SizedBox(height: 6),
+              Text(
+                _activeModel.isEmpty ? 'No model selected' : _activeModel,
+                style: text.bodySmall?.copyWith(
+                  color: colors.inkPrimary,
+                  fontFamily: 'monospace',
+                  height: 1.35,
                 ),
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+              ),
+              if (_error != null) ...<Widget>[
+                const SizedBox(height: 8),
+                Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: <Widget>[
+                    Icon(
+                      Icons.error_outline,
+                      size: 16,
+                      color: colors.accentDeep,
+                    ),
+                    const SizedBox(width: 6),
+                    Expanded(
+                      child: Text(
+                        _error!,
+                        style: text.bodySmall?.copyWith(
+                          color: colors.inkPrimary,
+                          height: 1.35,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ],
+              const SizedBox(height: 8),
+              Row(
+                children: <Widget>[
+                  Expanded(
+                    child: FilledButton(
+                      onPressed: _openPicker,
+                      style: FilledButton.styleFrom(
+                        backgroundColor: colors.accentPrimary,
+                        foregroundColor: colors.onAccent,
+                        minimumSize: const Size(0, 36),
+                        padding: const EdgeInsets.symmetric(horizontal: 12),
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(8),
+                        ),
+                      ),
+                      child: Text(
+                        buttonLabel,
+                        style: text.labelMedium?.copyWith(
+                          color: colors.onAccent,
+                          fontWeight: FontWeight.w600,
+                        ),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 6),
+                  IconButton(
+                    onPressed: _canFetch && !_fetching ? _fetchModels : null,
+                    tooltip: 'Refresh models',
+                    visualDensity: VisualDensity.compact,
+                    icon: Icon(
+                      Icons.refresh,
+                      size: 18,
+                      color: _canFetch && !_fetching
+                          ? colors.accentPrimary
+                          : colors.inkSecondary,
+                    ),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+// ------------------------------------------------------------ model picker
+
+class _ModelPickerSheet extends StatefulWidget {
+  const _ModelPickerSheet({
+    required this.models,
+    required this.selectedId,
+    required this.initialFreeOnly,
+  });
+
+  final List<RemoteModelInfo> models;
+  final String selectedId;
+  final bool initialFreeOnly;
+
+  @override
+  State<_ModelPickerSheet> createState() => _ModelPickerSheetState();
+}
+
+class _ModelPickerSheetState extends State<_ModelPickerSheet> {
+  final TextEditingController _search = TextEditingController();
+  late bool _freeOnly;
+
+  @override
+  void initState() {
+    super.initState();
+    _freeOnly = widget.initialFreeOnly;
+  }
+
+  @override
+  void dispose() {
+    _search.dispose();
+    super.dispose();
+  }
+
+  List<RemoteModelInfo> get _filtered {
+    final String query = _search.text.trim().toLowerCase();
+    return widget.models
+        .where((RemoteModelInfo model) {
+          if (_freeOnly && !model.isFree) {
+            return false;
+          }
+          if (query.isEmpty) {
+            return true;
+          }
+          return model.name.toLowerCase().contains(query) ||
+              model.id.toLowerCase().contains(query);
+        })
+        .toList(growable: false);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final AppColors colors = context.colors;
+    final TextTheme text = Theme.of(context).textTheme;
+    final List<RemoteModelInfo> filtered = _filtered;
+
+    return SizedBox(
+      height: MediaQuery.sizeOf(context).height * 0.82,
+      child: Container(
+        decoration: BoxDecoration(
+          color: colors.bgPrimary,
+          borderRadius: const BorderRadius.vertical(top: Radius.circular(24)),
+          border: Border.all(color: colors.borderHairline),
+        ),
+        child: SafeArea(
+          top: false,
+          child: Column(
+            children: <Widget>[
+              const SizedBox(height: 10),
+              Container(
+                width: 44,
+                height: 3,
+                decoration: BoxDecoration(
+                  color: colors.borderHairline,
+                  borderRadius: BorderRadius.circular(2),
+                ),
+              ),
+              Padding(
+                padding: const EdgeInsets.fromLTRB(20, 12, 8, 0),
+                child: Row(
+                  children: <Widget>[
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        mainAxisSize: MainAxisSize.min,
+                        children: <Widget>[
+                          Text(
+                            'Choose a Model',
+                            style: text.headlineSmall?.copyWith(
+                              fontFamily: AppTheme.serifFamily,
+                              color: colors.inkPrimary,
+                              fontWeight: FontWeight.w500,
+                            ),
+                          ),
+                          const SizedBox(height: 2),
+                          Text(
+                            '${widget.models.length} models from the live catalog',
+                            style: text.bodySmall?.copyWith(
+                              color: colors.inkSecondary,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    IconButton(
+                      onPressed: () => Navigator.of(context).pop(),
+                      tooltip: 'Close',
+                      icon: const Icon(Icons.close, size: 20),
+                      color: colors.inkSecondary,
+                      visualDensity: VisualDensity.compact,
+                    ),
+                  ],
+                ),
+              ),
+              Padding(
+                padding: const EdgeInsets.fromLTRB(20, 10, 20, 0),
+                child: TextField(
+                  controller: _search,
+                  onChanged: (_) => setState(() {}),
+                  style: text.bodyMedium?.copyWith(color: colors.inkPrimary),
+                  decoration: InputDecoration(
+                    hintText: 'Search by name or model ID…',
+                    hintStyle: text.bodyMedium?.copyWith(
+                      color: colors.inkSecondary,
+                    ),
+                    filled: true,
+                    fillColor: colors.surfaceElevated,
+                    contentPadding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 12,
+                    ),
+                    prefixIcon: Icon(
+                      Icons.search,
+                      size: 18,
+                      color: colors.inkSecondary,
+                    ),
+                    suffixIcon: _search.text.isEmpty
+                        ? null
+                        : IconButton(
+                            onPressed: () {
+                              _search.clear();
+                              setState(() {});
+                            },
+                            icon: Icon(
+                              Icons.close,
+                              size: 16,
+                              color: colors.inkSecondary,
+                            ),
+                          ),
+                    border: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(8),
+                      borderSide: BorderSide(color: colors.borderHairline),
+                    ),
+                    enabledBorder: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(8),
+                      borderSide: BorderSide(color: colors.borderHairline),
+                    ),
+                    focusedBorder: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(8),
+                      borderSide: BorderSide(color: colors.accentPrimary),
+                    ),
+                  ),
+                ),
+              ),
+              Padding(
+                padding: const EdgeInsets.fromLTRB(20, 8, 20, 8),
+                child: Row(
+                  children: <Widget>[
+                    FilterChip(
+                      selected: _freeOnly,
+                      onSelected: (bool value) =>
+                          setState(() => _freeOnly = value),
+                      label: Text(
+                        'Free Models Only',
+                        style: text.labelSmall?.copyWith(
+                          color: _freeOnly
+                              ? colors.accentOnTint
+                              : colors.inkSecondary,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                      selectedColor: colors.accentTint,
+                      backgroundColor: colors.surfaceElevated,
+                      checkmarkColor: colors.accentPrimary,
+                      side: BorderSide(
+                        color: _freeOnly
+                            ? colors.accentPrimary
+                            : colors.borderHairline,
+                      ),
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(999),
+                      ),
+                      visualDensity: VisualDensity.compact,
+                    ),
+                    const Spacer(),
+                    Text(
+                      '${filtered.length} shown',
+                      style: text.labelSmall?.copyWith(
+                        color: colors.inkSecondary,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              const HairlineDivider(),
+              Expanded(
+                child: filtered.isEmpty
+                    ? Center(
+                        child: Padding(
+                          padding: const EdgeInsets.all(24),
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            children: <Widget>[
+                              Icon(
+                                Icons.search_off,
+                                size: 32,
+                                color: colors.inkSecondary,
+                              ),
+                              const SizedBox(height: 8),
+                              Text(
+                                'No models match your filters.',
+                                style: text.bodySmall?.copyWith(
+                                  color: colors.inkSecondary,
+                                ),
+                                textAlign: TextAlign.center,
+                              ),
+                            ],
+                          ),
+                        ),
+                      )
+                    : ListView.separated(
+                        padding: const EdgeInsets.fromLTRB(16, 10, 16, 16),
+                        itemCount: filtered.length,
+                        separatorBuilder: (BuildContext context, int index) =>
+                            const SizedBox(height: 8),
+                        itemBuilder: (BuildContext context, int index) {
+                          final RemoteModelInfo model = filtered[index];
+                          return _ModelTile(
+                            colors: colors,
+                            text: text,
+                            model: model,
+                            selected: model.id == widget.selectedId,
+                            onTap: () => Navigator.of(context).pop(model),
+                          );
+                        },
+                      ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _ModelTile extends StatelessWidget {
+  const _ModelTile({
+    required this.colors,
+    required this.text,
+    required this.model,
+    required this.selected,
+    required this.onTap,
+  });
+
+  final AppColors colors;
+  final TextTheme text;
+  final RemoteModelInfo model;
+  final bool selected;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    return PressableScale(
+      onTap: onTap,
+      scale: 0.995,
+      child: Container(
+        padding: const EdgeInsets.all(12),
+        decoration: BoxDecoration(
+          color: selected
+              ? colors.accentTint.withValues(alpha: 0.55)
+              : colors.surfaceCard,
+          borderRadius: BorderRadius.circular(12),
+          border: Border.all(
+            color: selected ? colors.accentPrimary : colors.borderHairline,
+          ),
+        ),
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: <Widget>[
+            Icon(
+              selected ? Icons.check_circle : Icons.radio_button_off,
+              size: 18,
+              color: selected ? colors.accentPrimary : colors.inkSecondary,
+            ),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: <Widget>[
+                  Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: <Widget>[
+                      Expanded(
+                        child: Text(
+                          model.name,
+                          style: text.labelLarge?.copyWith(
+                            color: colors.inkPrimary,
+                            fontWeight: FontWeight.w600,
+                          ),
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ),
+                      if (model.isFree) ...<Widget>[
+                        const SizedBox(width: 6),
+                        PillTag(
+                          label: 'FREE',
+                          tone: PillTone.tint,
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 7,
+                            vertical: 2,
+                          ),
+                          style: text.labelSmall,
+                        ),
+                      ],
+                    ],
+                  ),
+                  const SizedBox(height: 3),
+                  Text(
+                    model.id,
+                    style: text.bodySmall?.copyWith(
+                      color: colors.inkSecondary,
+                      fontFamily: 'monospace',
+                      height: 1.3,
+                    ),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                  const SizedBox(height: 6),
+                  Wrap(
+                    spacing: 6,
+                    runSpacing: 4,
+                    children: <Widget>[
+                      PillTag(
+                        label: model.providerLabel,
+                        tone: PillTone.neutral,
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 7,
+                          vertical: 2,
+                        ),
+                        style: text.labelSmall,
+                      ),
+                      if (model.contextLabel != null)
+                        PillTag(
+                          label: model.contextLabel!,
+                          tone: PillTone.neutral,
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 7,
+                            vertical: 2,
+                          ),
+                          style: text.labelSmall,
+                        ),
+                    ],
+                  ),
+                ],
               ),
             ),
           ],
         ),
-      ],
+      ),
     );
   }
 }
