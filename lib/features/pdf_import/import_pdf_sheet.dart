@@ -56,6 +56,8 @@ class _ImportPdfSheetState extends ConsumerState<ImportPdfSheet> {
     final AiSettings settings = ref.watch(aiSettingsProvider);
     final bool hasEngine =
         settings.preset == AiProviderPreset.onDevice ||
+        (settings.preset == AiProviderPreset.custom &&
+            (settings.customBaseUrl ?? '').trim().isNotEmpty) ||
         (settings.preset.requiresApiKey && settings.apiKey.isNotEmpty);
 
     return SafeArea(
@@ -429,6 +431,9 @@ class _ImportPdfSheetState extends ConsumerState<ImportPdfSheet> {
         _cancelRequested = false;
         _error = wasCancelled
             ? null
+            : settings.preset == AiProviderPreset.onDevice
+            ? 'The on-device model took too long to respond (10 minutes). '
+                  'Try fewer pages or fewer cards.'
             : 'The AI provider took too long to respond (2 minutes). '
                   'Try a faster model or fewer cards.';
         _status = wasCancelled

@@ -132,6 +132,23 @@ class RemoteModelCatalogService {
       );
       return _decode(response.data);
     } on DioException catch (error) {
+      if (error.type == DioExceptionType.receiveTimeout ||
+          error.type == DioExceptionType.sendTimeout) {
+        throw const RemoteModelCatalogException(
+          'Model catalog request timed out after 2 minutes.',
+        );
+      }
+      if (error.type == DioExceptionType.connectionTimeout) {
+        throw const RemoteModelCatalogException(
+          'Could not reach the provider within 30 seconds. Check your '
+          'internet connection and base URL.',
+        );
+      }
+      if (error.type == DioExceptionType.connectionError) {
+        throw const RemoteModelCatalogException(
+          'Network error — check your internet connection and base URL.',
+        );
+      }
       throw RemoteModelCatalogException(
         describeHttpError(
           error.response?.statusCode,

@@ -403,7 +403,8 @@ class OpenAiCompatibleEngine implements FlashcardAiEngine {
     String? apiKey,
     Dio? client,
     FlutterSecureStorage? storage,
-  }) : _storage = storage ?? const FlutterSecureStorage(),
+  }) : _apiKey = apiKey?.trim(),
+       _storage = storage ?? const FlutterSecureStorage(),
        _dio = client ?? Dio() {
     final base = preset.baseUrl ?? customBaseUrl;
     _baseUrl = base == null || base.isEmpty
@@ -418,6 +419,7 @@ class OpenAiCompatibleEngine implements FlashcardAiEngine {
 
   /// A model chosen from the live catalog; takes priority over the default.
   final String? modelOverride;
+  String? _apiKey;
   final FlutterSecureStorage _storage;
   final Dio _dio;
 
@@ -429,8 +431,11 @@ class OpenAiCompatibleEngine implements FlashcardAiEngine {
 
   @override
   Future<bool> get isReady async {
-    if (!preset.isHttp) {
+    if (!preset.isHttp || _baseUrl.isEmpty) {
       return false;
+    }
+    if (preset == AiProviderPreset.custom) {
+      return true;
     }
     final key = await _readKey();
     return key != null && key.isNotEmpty;
@@ -443,6 +448,7 @@ class OpenAiCompatibleEngine implements FlashcardAiEngine {
 
   /// Configure the engine from a saved [AiSettings].
   Future<void> configure(AiSettings settings) async {
+    _apiKey = settings.apiKey.trim();
     _baseUrl = settings.customBaseUrl ?? preset.baseUrl ?? '';
     _baseUrl = _baseUrl.replaceAll(RegExp(r'/+$'), '');
     _model =
@@ -473,6 +479,10 @@ class OpenAiCompatibleEngine implements FlashcardAiEngine {
   }
 
   Future<String?> _readKey() async {
+    final String? direct = _apiKey;
+    if (direct != null && direct.isNotEmpty) {
+      return direct;
+    }
     final value = await _storage.read(key: _AiSettingsKeys.apiKey);
     return value == null || value.isEmpty ? null : value;
   }
@@ -487,8 +497,13 @@ class OpenAiCompatibleEngine implements FlashcardAiEngine {
     required CardStyle style,
     void Function(String message)? onStep,
   }) async {
-    final key = await _readKey();
-    if (key == null || key.isEmpty) {
+    if (_baseUrl.isEmpty) {
+      throw const AiRequestException(
+        'No base URL is configured. Enter a base URL in Settings first.',
+      );
+    }
+    final String key = (await _readKey()) ?? '';
+    if (key.isEmpty && preset != AiProviderPreset.custom) {
       throw StateError('No API key configured for $name.');
     }
 
@@ -525,23 +540,31 @@ class OpenAiCompatibleEngine implements FlashcardAiEngine {
     return _parseCards(content, startPage);
   }
 
+  /// Light connectivity handshake that throws an actionable
+  /// [AiRequestException] when the endpoint rejects the request.
+  Future<void> verifyConnection() async {
+    if (_baseUrl.isEmpty) {
+      throw const AiRequestException(
+        'Enter a base URL before testing the connection.',
+      );
+    }
+    final String key = (await _readKey()) ?? '';
+    if (key.isEmpty && preset != AiProviderPreset.custom) {
+      throw const AiRequestException('Paste an API key before testing.');
+    }
+    await _chatWithModelFallback(key, <String, dynamic>{
+      'messages': <Map<String, dynamic>>[
+        <String, dynamic>{'role': 'user', 'content': 'Reply with exactly: OK'},
+      ],
+      'temperature': 0,
+      'max_tokens': 16,
+    });
+  }
+
   @override
   Future<bool> testConnection() async {
     try {
-      final key = await _readKey();
-      if (key == null || key.isEmpty) {
-        return false;
-      }
-      await _chatWithModelFallback(key, <String, dynamic>{
-        'messages': <Map<String, dynamic>>[
-          <String, dynamic>{
-            'role': 'user',
-            'content': 'Reply with exactly: OK',
-          },
-        ],
-        'temperature': 0,
-        'max_tokens': 16,
-      });
+      await verifyConnection();
       return true;
     } catch (_) {
       return false;
@@ -597,10 +620,10 @@ class OpenAiCompatibleEngine implements FlashcardAiEngine {
     String apiKey, {
     int maxRetries = 3,
   }) async {
-    final headers = <String, String>{
-      'Content-Type': 'application/json',
-      'Authorization': 'Bearer $apiKey',
-    };
+    final headers = <String, String>{'Content-Type': 'application/json'};
+    if (apiKey.isNotEmpty) {
+      headers['Authorization'] = 'Bearer $apiKey';
+    }
     // OpenRouter asks for optional referral headers; they are harmless
     // elsewhere and help with free-tier attribution.
     if (preset == AiProviderPreset.openrouter) {
@@ -771,7 +794,8 @@ class OpenAiCompatibleEngine implements FlashcardAiEngine {
     return cleaned.trim();
   }
 
-  /// Pulls the first JSON code fence, falling back to the whole string.
+  /// Pulls the first JSON code fence, falling back to the whole string with
+  /// any unclosed markdown fences stripped.
   static String _extractJson(String text) {
     final RegExp fence = RegExp(
       r'```(?:json)?\s*([\s\S]*?)```',
@@ -784,7 +808,10 @@ class OpenAiCompatibleEngine implements FlashcardAiEngine {
         return inner;
       }
     }
-    return text;
+    return text
+        .replaceAll(RegExp(r'```(?:json)?', caseSensitive: false), '')
+        .replaceAll('```', '')
+        .trim();
   }
 
   // --------------------------------------------------------------- prompts

@@ -1279,11 +1279,15 @@ class _ApiKeyBox extends ConsumerStatefulWidget {
 
 class _ApiKeyBoxState extends ConsumerState<_ApiKeyBox> {
   late final TextEditingController _controller;
+  late final TextEditingController _baseUrlController;
 
   @override
   void initState() {
     super.initState();
     _controller = TextEditingController(text: widget.settings.apiKey);
+    _baseUrlController = TextEditingController(
+      text: widget.settings.customBaseUrl ?? '',
+    );
   }
 
   @override
@@ -1298,11 +1302,20 @@ class _ApiKeyBoxState extends ConsumerState<_ApiKeyBox> {
         selection: TextSelection.collapsed(offset: saved.length),
       );
     }
+    final String savedUrl = widget.settings.customBaseUrl ?? '';
+    if (savedUrl != (oldWidget.settings.customBaseUrl ?? '') &&
+        savedUrl != _baseUrlController.text) {
+      _baseUrlController.value = TextEditingValue(
+        text: savedUrl,
+        selection: TextSelection.collapsed(offset: savedUrl.length),
+      );
+    }
   }
 
   @override
   void dispose() {
     _controller.dispose();
+    _baseUrlController.dispose();
     super.dispose();
   }
 
@@ -1337,19 +1350,62 @@ class _ApiKeyBoxState extends ConsumerState<_ApiKeyBox> {
           style: text.bodySmall?.copyWith(color: colors.inkSecondary),
         ),
         const SizedBox(height: 10),
+        if (settings.preset == AiProviderPreset.custom) ...<Widget>[
+          TextField(
+            controller: _baseUrlController,
+            onChanged: (String value) {
+              ref
+                  .read(aiSettingsProvider.notifier)
+                  .setCustomBaseUrl(value.trim().isEmpty ? null : value.trim());
+            },
+            keyboardType: TextInputType.url,
+            style: text.bodyMedium?.copyWith(
+              color: colors.inkPrimary,
+              fontFamily: 'monospace',
+            ),
+            decoration: InputDecoration(
+              hintText: 'http://localhost:11434/v1',
+              hintStyle: text.bodyMedium?.copyWith(
+                color: colors.inkSecondary,
+                fontFamily: 'monospace',
+              ),
+              filled: true,
+              fillColor: colors.surfaceCard,
+              contentPadding: const EdgeInsets.symmetric(
+                horizontal: 12,
+                vertical: 14,
+              ),
+              border: OutlineInputBorder(
+                borderRadius: BorderRadius.circular(8),
+                borderSide: BorderSide(color: colors.borderHairline),
+              ),
+              enabledBorder: OutlineInputBorder(
+                borderRadius: BorderRadius.circular(8),
+                borderSide: BorderSide(color: colors.borderHairline),
+              ),
+              focusedBorder: OutlineInputBorder(
+                borderRadius: BorderRadius.circular(8),
+                borderSide: BorderSide(color: colors.accentPrimary),
+              ),
+            ),
+          ),
+          const SizedBox(height: 8),
+        ],
         Row(
           children: <Widget>[
             Expanded(
               child: TextField(
-                onChanged: onKeyChanged,
-                controller: TextEditingController(text: settings.apiKey),
+                onChanged: widget.onKeyChanged,
+                controller: _controller,
                 obscureText: obscured,
                 style: text.bodyMedium?.copyWith(
                   color: colors.inkPrimary,
                   fontFamily: 'monospace',
                 ),
                 decoration: InputDecoration(
-                  hintText: 'Paste external API token...',
+                  hintText: settings.preset == AiProviderPreset.custom
+                      ? 'Optional API token (blank for local Ollama)...'
+                      : 'Paste external API token...',
                   hintStyle: text.bodyMedium?.copyWith(
                     color: colors.inkSecondary,
                     fontFamily: 'monospace',
@@ -1389,34 +1445,36 @@ class _ApiKeyBoxState extends ConsumerState<_ApiKeyBox> {
           ],
         ),
         const SizedBox(height: 8),
-        Align(
-          alignment: Alignment.centerLeft,
-          child: TextButton(
-            onPressed: () {
-              final Uri url = Uri.parse(
-                settings.preset == AiProviderPreset.gemini
-                    ? 'https://aistudio.google.com/'
-                    : 'https://platform.openai.com/api-keys',
-              );
-              ScaffoldMessenger.of(context)
-                ..hideCurrentSnackBar()
-                ..showSnackBar(
-                  SnackBar(
-                    content: Text('Get a free key at ${url.toString()}'),
-                    backgroundColor: colors.surfaceElevated,
-                  ),
-                );
-            },
-            child: Text(
-              'Get free API key',
-              style: text.labelSmall?.copyWith(
-                color: colors.accentPrimary,
-                fontWeight: FontWeight.w600,
-                decoration: TextDecoration.underline,
+        if (settings.preset != AiProviderPreset.custom)
+          Align(
+            alignment: Alignment.centerLeft,
+            child: TextButton(
+              onPressed: () {
+                final String url = switch (settings.preset) {
+                  AiProviderPreset.gemini => 'https://aistudio.google.com/apikey',
+                  AiProviderPreset.groq => 'https://console.groq.com/keys',
+                  AiProviderPreset.openrouter => 'https://openrouter.ai/keys',
+                  AiProviderPreset.custom || AiProviderPreset.onDevice => '',
+                };
+                ScaffoldMessenger.of(context)
+                  ..hideCurrentSnackBar()
+                  ..showSnackBar(
+                    SnackBar(
+                      content: Text('Get a free key at $url'),
+                      backgroundColor: colors.surfaceElevated,
+                    ),
+                  );
+              },
+              child: Text(
+                'Get free API key',
+                style: text.labelSmall?.copyWith(
+                  color: colors.accentPrimary,
+                  fontWeight: FontWeight.w600,
+                  decoration: TextDecoration.underline,
+                ),
               ),
             ),
           ),
-        ),
         const SizedBox(height: 6),
         _ModelCatalogPanel(colors: colors, settings: settings),
       ],
@@ -1554,23 +1612,42 @@ class _ModelCatalogPanelState extends ConsumerState<_ModelCatalogPanel> {
       _fetching = true;
       _error = null;
     });
-    final bool ok = await AiEngineFactory.forPreset(
-      preset: _settings.preset,
-      customBaseUrl: _settings.customBaseUrl,
-      customModel: _settings.customModel,
-      selectedModelId: _settings.selectedModelFor(_settings.preset),
-      apiKey: _settings.apiKey,
-    ).testConnection();
-    if (!mounted) {
-      return;
-    }
-    if (!ok) {
-      setState(() {
-        _fetching = false;
-        _error = 'Handshake failed — check your key and base URL.';
-      });
-      _showSnack('Handshake failed — check your key and base URL.');
-      return;
+    final bool skipChatHandshake =
+        _settings.preset == AiProviderPreset.custom && _activeModel.isEmpty;
+    if (!skipChatHandshake) {
+      final FlashcardAiEngine engine = AiEngineFactory.forPreset(
+        preset: _settings.preset,
+        customBaseUrl: _settings.customBaseUrl,
+        customModel: _settings.customModel,
+        selectedModelId: _settings.selectedModelFor(_settings.preset),
+        apiKey: _settings.apiKey,
+      );
+      try {
+        if (engine is OpenAiCompatibleEngine) {
+          await engine.verifyConnection();
+        } else {
+          final bool ok = await engine.testConnection();
+          if (!ok) {
+            throw const AiRequestException(
+              'Handshake failed — check your key and base URL.',
+            );
+          }
+        }
+      } catch (error) {
+        if (!mounted) {
+          return;
+        }
+        final String message = error.toString();
+        setState(() {
+          _fetching = false;
+          _error = message;
+        });
+        _showSnack(message);
+        return;
+      }
+      if (!mounted) {
+        return;
+      }
     }
     try {
       final List<RemoteModelInfo> models = await _catalog().fetchModels();
