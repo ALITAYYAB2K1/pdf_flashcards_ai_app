@@ -10,6 +10,9 @@ import 'package:flutter/services.dart';
 abstract final class ScreenKeepAwake {
   static const MethodChannel _channel = MethodChannel('folio/keep_screen_on');
 
+  /// Enables or disables the keep-awake flag in one call.
+  static Future<void> setEnabled(bool enabled) => _set(enabled);
+
   static Future<void> enable() => _set(true);
 
   static Future<void> disable() => _set(false);

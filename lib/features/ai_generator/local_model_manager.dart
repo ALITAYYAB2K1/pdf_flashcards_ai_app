@@ -1,7 +1,9 @@
 /// Curated on-device GGUF models and their download lifecycle.
 library;
 
+import 'dart:async';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:dio/dio.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -103,6 +105,12 @@ class LocalModelManager {
 
   final Dio _dio;
 
+  /// Automatic retries for transient socket/timeout drops.
+  static const int _maxRetries = 3;
+
+  /// Minimum gap between progress callbacks while streaming.
+  static const int _progressIntervalMs = 120;
+
   Future<Directory> _modelsDirectory() async {
     final Directory support = await getApplicationSupportDirectory();
     final Directory models = Directory(p.join(support.path, 'models'));
@@ -132,65 +140,351 @@ class LocalModelManager {
     return file.length();
   }
 
-  /// Downloads [model] into the models directory.
+  /// Bytes saved in the `<targetPath>.part` file, or `0` when there is none.
   ///
-  /// The transfer writes to a `.part` file and only renames it once complete.
-  /// [cancelToken] aborts the download; [onProgress] receives byte counts.
+  /// A non-zero value means an interrupted or paused download can be resumed
+  /// from that exact byte offset.
+  Future<int> partialBytes(LocalModelInfo model) async {
+    final String targetPath = await pathFor(model);
+    return _lengthOf(File('$targetPath.part'));
+  }
+
+  /// Downloads [model] into the models directory, resuming any `.part` file.
+  ///
+  /// The transfer writes to `<target>.part` and only renames it once complete.
+  /// Interrupted transfers keep the `.part` file so a later call can request
+  /// `Range: bytes=<saved>-` and continue from the exact byte offset. Transient
+  /// socket or timeout drops are retried automatically (up to [_maxRetries])
+  /// before a [LocalModelDownloadException] is surfaced.
+  ///
+  /// [cancelToken] pauses the transfer without deleting the partial file;
+  /// [onProgress] receives cumulative byte counts.
   Future<void> download(
     LocalModelInfo model, {
     CancelToken? cancelToken,
     LocalModelProgressCallback? onProgress,
   }) async {
     final String targetPath = await pathFor(model);
-    final String partialPath = '$targetPath.part';
-    final File partialFile = File(partialPath);
+    final File partialFile = File('$targetPath.part');
+    final File targetFile = File(targetPath);
 
-    if (await partialFile.exists()) {
-      await partialFile.delete();
+    int retries = 0;
+    bool rangeResetTried = false;
+
+    while (true) {
+      _throwIfCancelled(cancelToken, model);
+      try {
+        final bool restartFromZero = await _streamOnce(
+          model,
+          partialFile: partialFile,
+          cancelToken: cancelToken,
+          onProgress: onProgress,
+        );
+        if (restartFromZero) {
+          if (rangeResetTried) {
+            throw LocalModelDownloadException(
+              'The server refused to resume ${model.displayName}. '
+              'Tap Download again to start over.',
+            );
+          }
+          rangeResetTried = true;
+          continue;
+        }
+        await _promotePartial(partialFile, targetFile);
+        final int completedBytes = await targetFile.length();
+        onProgress?.call(completedBytes, completedBytes);
+        return;
+      } catch (error) {
+        if (error is LocalModelDownloadException) {
+          rethrow;
+        }
+        if (error is DioException && CancelToken.isCancel(error)) {
+          rethrow;
+        }
+        if (!_isTransient(error) || retries >= _maxRetries) {
+          throw LocalModelDownloadException(_describeFailure(error, model));
+        }
+        retries += 1;
+        await Future<void>.delayed(Duration(milliseconds: 400 * retries));
+      }
+    }
+  }
+
+  /// Performs one HTTP request and streams its body into [partialFile].
+  ///
+  /// Returns `true` when the saved bytes were rejected by the server and the
+  /// caller should retry once from byte 0.
+  Future<bool> _streamOnce(
+    LocalModelInfo model, {
+    required File partialFile,
+    required CancelToken? cancelToken,
+    required LocalModelProgressCallback? onProgress,
+  }) async {
+    final int existingBytes = await _lengthOf(partialFile);
+    final Response<ResponseBody> response = await _dio.get<ResponseBody>(
+      model.downloadUrl,
+      cancelToken: cancelToken,
+      options: Options(
+        responseType: ResponseType.stream,
+        connectTimeout: const Duration(seconds: 30),
+        receiveTimeout: const Duration(minutes: 15),
+        headers: existingBytes > 0
+            ? <String, dynamic>{'Range': 'bytes=$existingBytes-'}
+            : null,
+        validateStatus: (int? status) =>
+            status != null && (status < 400 || status == 416),
+        followRedirects: true,
+        maxRedirects: 5,
+      ),
+    );
+
+    final ResponseBody? body = response.data;
+    if (body == null) {
+      throw LocalModelDownloadException(
+        'The server returned an empty response for ${model.displayName}.',
+      );
     }
 
-    try {
-      await _dio.download(
-        model.downloadUrl,
-        partialPath,
-        cancelToken: cancelToken,
-        onReceiveProgress: onProgress,
-        options: Options(
-          connectTimeout: const Duration(seconds: 30),
-          receiveTimeout: const Duration(minutes: 15),
-        ),
-      );
+    final int status = response.statusCode ?? 0;
+    final String? contentRange = response.headers.value('content-range');
 
-      final File targetFile = File(targetPath);
-      if (await targetFile.exists()) {
-        await targetFile.delete();
+    if (status == 416) {
+      await _drain(body);
+      // RFC 7233 servers report the real file size as `bytes */<total>`.
+      final int? remoteTotal = _totalFromContentRange(contentRange);
+      final bool complete =
+          existingBytes > 0 &&
+          (remoteTotal != null
+              ? existingBytes >= remoteTotal
+              : existingBytes >= model.approxBytes);
+      if (complete) {
+        return false;
       }
-      await partialFile.rename(targetPath);
-    } catch (error) {
+      // The saved bytes are unusable; start over exactly once.
       if (await partialFile.exists()) {
-        try {
+        await partialFile.delete();
+      }
+      return true;
+    }
+
+    if (status != 200 && status != 206) {
+      await _drain(body);
+      throw LocalModelDownloadException(
+        'HTTP $status while downloading ${model.displayName}.',
+      );
+    }
+
+    if (status == 206) {
+      final int? rangeStart = _rangeStart(contentRange);
+      if (rangeStart != null && rangeStart != existingBytes) {
+        // The server resumed from a different offset than requested.
+        await _drain(body);
+        if (await partialFile.exists()) {
           await partialFile.delete();
-        } catch (_) {
-          // Best-effort cleanup; the original error is surfaced below.
         }
+        return true;
       }
-      // Cancellation keeps its DioException so callers can recognise it.
-      if (error is DioException && CancelToken.isCancel(error)) {
-        rethrow;
-      }
-      if (error is DioException) {
-        throw LocalModelDownloadException(_describeDownloadError(error, model));
-      }
-      if (error is SocketException) {
-        throw LocalModelDownloadException(
-          'Network error while downloading ${model.displayName}: '
-          '${error.osError?.message ?? error.message}.',
+    }
+
+    final int contentLength = body.contentLength;
+    final int startOffset = status == 206 ? existingBytes : 0;
+    final int? exactTotal = status == 206
+        ? (_totalFromContentRange(contentRange) ??
+              (contentLength > 0 ? existingBytes + contentLength : null))
+        : (contentLength > 0 ? contentLength : null);
+    final int totalBytes = exactTotal ?? model.approxBytes;
+
+    final IOSink sink = partialFile.openWrite(
+      mode: status == 206 ? FileMode.append : FileMode.write,
+    );
+    await _pumpBody(
+      body.stream,
+      sink: sink,
+      startOffset: startOffset,
+      totalBytes: totalBytes,
+      cancelToken: cancelToken,
+      onProgress: onProgress,
+    );
+
+    if (exactTotal != null) {
+      final int writtenBytes = await _lengthOf(partialFile);
+      if (writtenBytes < exactTotal) {
+        // The socket closed before the advertised length arrived; retry with a
+        // Range request from the bytes that actually reached the disk.
+        throw DioException.connectionError(
+          requestOptions: response.requestOptions,
+          reason: 'Connection closed after $writtenBytes of $exactTotal bytes.',
         );
       }
-      throw LocalModelDownloadException(
-        'Download of ${model.displayName} failed: $error',
-      );
     }
+    return false;
+  }
+
+  /// Writes [stream] into [sink], reporting throttled cumulative progress.
+  Future<void> _pumpBody(
+    Stream<Uint8List> stream, {
+    required IOSink sink,
+    required int startOffset,
+    required int totalBytes,
+    required CancelToken? cancelToken,
+    required LocalModelProgressCallback? onProgress,
+  }) async {
+    int sessionBytes = 0;
+    final Stopwatch sinceReport = Stopwatch()..start();
+    onProgress?.call(startOffset, totalBytes);
+    // `IOSink.addStream` applies backpressure, so 1 GB+ bodies never buffer
+    // in memory. Throwing here cancels the response subscription as well.
+    final Stream<Uint8List> tracked = stream.map((Uint8List chunk) {
+      if (cancelToken != null && cancelToken.isCancelled) {
+        throw cancelToken.cancelError ??
+            DioException.requestCancelled(
+              requestOptions: RequestOptions(path: ''),
+              reason: 'Download paused',
+            );
+      }
+      sessionBytes += chunk.length;
+      if (sinceReport.elapsedMilliseconds >= _progressIntervalMs) {
+        sinceReport.reset();
+        onProgress?.call(startOffset + sessionBytes, totalBytes);
+      }
+      return chunk;
+    });
+    bool streamFailed = true;
+    try {
+      await sink.addStream(tracked);
+      streamFailed = false;
+      onProgress?.call(startOffset + sessionBytes, totalBytes);
+    } finally {
+      try {
+        await sink.flush();
+      } finally {
+        if (streamFailed) {
+          // On a stream error the file consumer has already closed the file;
+          // close again best-effort so the original error is not masked.
+          try {
+            await sink.close();
+          } catch (_) {
+            // Already closed by the consumer.
+          }
+        } else {
+          await sink.close();
+        }
+      }
+    }
+  }
+
+  /// Resolves the saved byte count of [file], or `0` when it does not exist.
+  static Future<int> _lengthOf(File file) async {
+    if (!await file.exists()) {
+      return 0;
+    }
+    return file.length();
+  }
+
+  /// Replaces [target] with a fully downloaded [partial] file.
+  static Future<void> _promotePartial(File partial, File target) async {
+    if (await target.exists()) {
+      await target.delete();
+    }
+    await partial.rename(target.path);
+  }
+
+  /// Discards a response body that will not be written to disk.
+  static Future<void> _drain(ResponseBody body) async {
+    try {
+      await body.stream.drain<void>();
+    } catch (_) {
+      // The body is irrelevant; ignore transport errors while discarding it.
+    }
+  }
+
+  /// Reads the total size from a `Content-Range: bytes a-b/total` header.
+  static int? _totalFromContentRange(String? header) {
+    if (header == null) {
+      return null;
+    }
+    final int slash = header.lastIndexOf('/');
+    if (slash < 0 || slash == header.length - 1) {
+      return null;
+    }
+    final String total = header.substring(slash + 1).trim();
+    if (total == '*') {
+      return null;
+    }
+    return int.tryParse(total);
+  }
+
+  /// Reads the first byte offset from a `Content-Range: bytes a-b/total` header.
+  static int? _rangeStart(String? header) {
+    if (header == null) {
+      return null;
+    }
+    final String value = header.trim();
+    if (!value.startsWith('bytes ')) {
+      return null;
+    }
+    final int dash = value.indexOf('-');
+    if (dash <= 6) {
+      return null;
+    }
+    return int.tryParse(value.substring(6, dash).trim());
+  }
+
+  /// Throws the cancellation error when the user paused the download.
+  static void _throwIfCancelled(
+    CancelToken? cancelToken,
+    LocalModelInfo model,
+  ) {
+    if (cancelToken != null && cancelToken.isCancelled) {
+      throw cancelToken.cancelError ??
+          DioException.requestCancelled(
+            requestOptions: RequestOptions(path: model.downloadUrl),
+            reason: 'Download paused',
+          );
+    }
+  }
+
+  /// Whether [error] is a temporary network problem worth retrying.
+  static bool _isTransient(Object error) {
+    if (error is DioException) {
+      switch (error.type) {
+        case DioExceptionType.connectionTimeout:
+        case DioExceptionType.sendTimeout:
+        case DioExceptionType.receiveTimeout:
+        case DioExceptionType.transformTimeout:
+        case DioExceptionType.connectionError:
+        case DioExceptionType.unknown:
+          return true;
+        case DioExceptionType.badResponse:
+          final int? status = error.response?.statusCode;
+          return status != null && status >= 500;
+        case DioExceptionType.badCertificate:
+        case DioExceptionType.cancel:
+          return false;
+      }
+    }
+    return error is SocketException ||
+        error is TimeoutException ||
+        error is HttpException;
+  }
+
+  static String _describeFailure(Object error, LocalModelInfo model) {
+    if (error is DioException) {
+      return _describeDownloadError(error, model);
+    }
+    if (error is SocketException) {
+      return 'Network error while downloading ${model.displayName}: '
+          '${error.osError?.message ?? error.message}.';
+    }
+    if (error is TimeoutException) {
+      return 'Download of ${model.displayName} timed out. Tap Resume to '
+          'continue from the saved bytes.';
+    }
+    if (error is HttpException) {
+      return 'The connection to the model host was interrupted while '
+          'downloading ${model.displayName}. Tap Resume to continue.';
+    }
+    return 'Download of ${model.displayName} failed: $error';
   }
 
   static String _describeDownloadError(
